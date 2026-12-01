@@ -147,4 +147,69 @@ mod tests {
             assert!((p.f_i[k] + g).abs() < 1e-7);
         }
     }
+
+    #[test]
+    fn known_dipole_configurations() {
+        let z = DVec3::Z;
+        let a = dipole(2.0 * z, z, z); // head to tail: U = -2/r^3, F = -6/r^4
+        assert!((a.energy + 0.25).abs() < 1e-12 && (a.f_i.z + 6.0 / 16.0).abs() < 1e-12);
+        let b = dipole(2.0 * DVec3::X, z, z); // side by side: U = +1/r^3, repulsive
+        assert!((b.energy - 0.125).abs() < 1e-12 && b.f_i.x > 0.0);
+        let c = dipole(2.0 * z, DVec3::X, z); // field of j at i is 2/r^3 z
+        assert!((c.t_i - DVec3::new(0.0, -0.25, 0.0)).length() < 1e-12);
+    }
+
+    #[test]
+    fn swapping_particles_is_consistent() {
+        let r = DVec3::new(1.3, -0.4, 0.7);
+        let (mi, mj) = (DVec3::new(0.3, 1.1, -0.5), DVec3::new(-0.8, 0.2, 0.9));
+        let (ij, ji) = (dipole(r, mi, mj), dipole(-r, mj, mi));
+        assert!((ij.f_i + ji.f_i).length() < 1e-12);
+        assert!((ij.t_i - ji.t_j).length() < 1e-12);
+        assert!((ij.energy - ji.energy).abs() < 1e-12);
+    }
+
+    #[test]
+    fn switch_is_identity_inside_and_zero_outside() {
+        let (mi, mj) = (DVec3::X, DVec3::Y + DVec3::Z);
+        let r_in = DVec3::new(1.5, 0.3, 0.0);
+        let p = dipole(r_in, mi, mj);
+        let s = switched(p, r_in, 4.0, 1.0);
+        assert_eq!(s.energy, p.energy);
+        let r_out = DVec3::new(4.01, 0.0, 0.0);
+        assert_eq!(switched(dipole(r_out, mi, mj), r_out, 4.0, 1.0).energy, 0.0);
+        let r_edge = DVec3::new(4.0 - 1e-7, 0.0, 0.0);
+        assert!(switched(dipole(r_edge, mi, mj), r_edge, 4.0, 1.0).energy.abs() < 1e-15);
+    }
+
+    #[test]
+    fn wca_is_repulsive_continuous_and_conservative() {
+        let (f, e) = wca(DVec3::new(WCA_CUT + 1e-9, 0.0, 0.0), 1.0);
+        assert_eq!((f, e), (DVec3::ZERO, 0.0));
+        let (_, e) = wca(DVec3::new(WCA_CUT - 1e-6, 0.0, 0.0), 1.0);
+        assert!(e.abs() < 1e-9);
+        let r = DVec3::new(0.6, 0.5, 0.3);
+        let (f, _) = wca(r, 1.0);
+        assert!(f.dot(r) > 0.0);
+        let h = 1e-7;
+        for k in 0..3 {
+            let mut d = DVec3::ZERO;
+            d[k] = h;
+            let g = (wca(r + d, 1.0).1 - wca(r - d, 1.0).1) / (2.0 * h);
+            assert!((f[k] + g).abs() < 1e-4 * g.abs() + 1e-6);
+        }
+    }
+
+    #[test]
+    fn wall_force_is_conservative_and_finite() {
+        let h = 1e-7;
+        for x in [0.3, 0.45, 0.55] {
+            let (f, _) = wca_wall(x, 0.5);
+            let g = (wca_wall(x + h, 0.5).1 - wca_wall(x - h, 0.5).1) / (2.0 * h);
+            assert!((f + g).abs() < 1e-4 * g.abs() + 1e-6, "x={x}");
+            assert!(f > 0.0);
+        }
+        assert_eq!(wca_wall(0.6, 0.5), (0.0, 0.0));
+        assert!(wca_wall(-1.0, 0.5).0.is_finite());
+    }
 }

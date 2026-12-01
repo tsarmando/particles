@@ -26,6 +26,19 @@ non-magnetic solvent, modeled as soft spheres carrying point dipoles.
 Typical magnetite particles of 10–15 nm have λ ≈ 1–5. Above λ ≈ 3 the particles
 form chains, and an applied field aligns the chains with it.
 
+## Tests
+
+* C++ (`cpp/tests`, GoogleTest, fetched by CMake; `-DFERRO_TESTS=OFF` to skip): pair forces
+  and torques vs numerical derivatives, known dipole configurations, WCA, box wrap/minimum
+  image, octree queries vs brute force on an anisotropic off-center box (regression tests for
+  the original z and y bugs: reintroducing the z bug fails 6 tests), periodic neighbor search,
+  NVE energy conservation, equipartition, unit orientations.
+* Rust (`cargo test --release`, 40 tests): the same physics checks, plus RNG statistics, the
+  cell list, multipole shift exactness, FMM vs direct (uniform and clustered, error falling with
+  order, translation invariance, degenerate inputs), parameter validation, determinism by seed,
+  Newton's third law and momentum conservation for every solver, cross-solver agreement, walls,
+  and the Zeeman term.
+
 ## Bugs fixed in the original C++
 
 1. **Wrong z test in the octree range query** (`tree.cpp`): it checked `v.z < maxr.z`
@@ -48,6 +61,7 @@ cd cpp && cmake -S . -B build && cmake --build build -j
 # Same positional arguments as before: N dt xlo xhi ylo yhi zlo zhi cutoff steps
 ./build/forces 500 0.002 0 10 0 10 0 10 4 5000 --lambda 4 --out traj.xyz
 ./build/forces 500 0.002 0 8 0 8 0 8 3.5 0 --check   # octree vs brute force
+(cd build && ctest)                                 # GoogleTest suite (20 tests)
 ```
 
 ## Rust

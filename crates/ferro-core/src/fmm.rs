@@ -421,4 +421,67 @@ mod tests {
             assert!(ef < tol && et < tol && ee < tol, "p={order}: {ef} {et} {ee}");
         }
     }
+
+    #[test]
+    fn tiny_inputs() {
+        let mut f = Fmm::new(FmmParams::default());
+        assert_eq!(f.evaluate(&[], &[]).force.len(), 0);
+        let r = f.evaluate(&[DVec3::ZERO], &[DVec3::Z]);
+        assert_eq!((r.force[0], r.energy), (DVec3::ZERO, 0.0));
+        // Two particles: a single leaf, so exactly the pair formula.
+        let pos = [DVec3::ZERO, DVec3::new(0.0, 0.0, 2.0)];
+        let m = [DVec3::Z, DVec3::Z];
+        let r = f.evaluate(&pos, &m);
+        assert!((r.energy + 0.25).abs() < 1e-14);
+    }
+
+    #[test]
+    fn coincident_points_do_not_produce_nan() {
+        let pos = vec![DVec3::new(1.0, 1.0, 1.0); 50];
+        let m = vec![DVec3::X; 50];
+        let r = Fmm::new(FmmParams::default()).evaluate(&pos, &m);
+        assert!(r.energy.is_finite() && r.force.iter().all(|f| f.is_finite()));
+    }
+
+    #[test]
+    fn net_force_vanishes_and_is_translation_invariant() {
+        let (pos, m) = setup(2000, 5);
+        let mut f = Fmm::new(FmmParams::default());
+        let a = f.evaluate(&pos, &m);
+        let scale = a.force.iter().map(|x| x.length()).sum::<f64>();
+        assert!(a.force.iter().copied().sum::<DVec3>().length() < 1e-4 * scale);
+        let shifted: Vec<DVec3> = pos.iter().map(|p| *p + DVec3::new(123.4, -56.7, 8.9)).collect();
+        let b = f.evaluate(&shifted, &m);
+        assert!(rel_err(&b.force, &a.force) < 1e-6);
+        assert!(((b.energy - a.energy) / a.energy).abs() < 1e-6);
+    }
+
+    #[test]
+    fn error_drops_with_order() {
+        let (pos, m) = setup(4000, 9);
+        let d = dipole_direct(&pos, &m);
+        let err = |order| {
+            let r = Fmm::new(FmmParams { order, theta: 0.7, leaf_size: 16 }).evaluate(&pos, &m);
+            rel_err(&r.torque, &d.torque)
+        };
+        let (e3, e6, e10) = (err(3), err(6), err(10));
+        assert!(e6 < e3 && e10 < e6, "{e3} {e6} {e10}");
+    }
+
+    #[test]
+    fn clustered_distribution() {
+        // Strongly non-uniform input exercises the adaptive tree.
+        let mut rng = Rng::new(21);
+        let mut pos = vec![];
+        for c in [DVec3::ZERO, DVec3::new(30.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 60.0)] {
+            for _ in 0..700 {
+                pos.push(c + 2.0 * rng.normal3());
+            }
+        }
+        let m: Vec<DVec3> = (0..pos.len()).map(|_| rng.unit_vector()).collect();
+        let d = dipole_direct(&pos, &m);
+        let r = Fmm::new(FmmParams::default()).evaluate(&pos, &m);
+        assert!(rel_err(&r.torque, &d.torque) < 1e-3);
+        assert!(rel_err(&r.force, &d.force) < 1e-3);
+    }
 }
