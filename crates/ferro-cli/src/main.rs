@@ -83,6 +83,9 @@ struct RunArgs {
     every: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// Worker threads (default: all cores).
+    #[arg(short = 't', long)]
+    threads: Option<usize>,
     /// Extended-XYZ trajectory file (readable by OVITO / ASE).
     #[arg(short, long)]
     out: Option<String>,
@@ -101,6 +104,16 @@ struct CheckArgs {
     leaf: usize,
     #[arg(long, default_value_t = 0.1)]
     phi: f64,
+    /// Worker threads (default: all cores).
+    #[arg(short = 't', long)]
+    threads: Option<usize>,
+}
+
+fn set_threads(t: Option<usize>) -> Result<(), String> {
+    if let Some(t) = t {
+        ferro_core::par::set_threads(t.max(1))?;
+    }
+    Ok(())
 }
 
 fn main() {
@@ -116,6 +129,7 @@ fn main() {
 }
 
 fn run(a: RunArgs) -> Result<(), String> {
+    set_threads(a.threads)?;
     let boundary = match a.boundary {
         BoundaryKind::Periodic => Boundary::Periodic,
         BoundaryKind::Walls => Boundary::Walls,
@@ -135,8 +149,8 @@ fn run(a: RunArgs) -> Result<(), String> {
     let mut sys = System::new(p)?;
     let l = bx.length();
     eprintln!(
-        "N={} box={:.2}x{:.2}x{:.2} phi={:.3} lambda={} kT={} gamma={} solver={:?}",
-        a.n, l.x, l.y, l.z, a.n as f64 * std::f64::consts::PI / 6.0 / bx.volume(), a.lambda, a.kt, a.gamma, solver
+        "N={} box={:.2}x{:.2}x{:.2} phi={:.3} lambda={} kT={} gamma={} solver={:?} threads={}",
+        a.n, l.x, l.y, l.z, a.n as f64 * std::f64::consts::PI / 6.0 / bx.volume(), a.lambda, a.kt, a.gamma, solver, ferro_core::par::threads()
     );
     let mut out = match &a.out {
         Some(path) => Some(BufWriter::new(File::create(path).map_err(|e| format!("{path}: {e}"))?)),
@@ -184,6 +198,7 @@ fn write_frame(w: &mut impl Write, s: &System) -> std::io::Result<()> {
 }
 
 fn fmm_check(a: CheckArgs) -> Result<(), String> {
+    set_threads(a.threads)?;
     println!("{:>8} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10}", "N", "direct_ms", "fmm_ms", "speedup", "force_err", "torque_err", "energy_err");
     for &n in &a.n {
         let side = side_for_fraction(n, a.phi);

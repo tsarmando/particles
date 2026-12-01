@@ -3,6 +3,7 @@ pub mod fmm;
 pub mod geom;
 pub mod multi;
 pub mod pair;
+pub mod par;
 pub mod rng;
 pub mod system;
 
