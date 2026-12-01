@@ -5,6 +5,7 @@ non-magnetic solvent, modeled as soft spheres carrying point dipoles.
 
 * `cpp/` is the original C++ program, fixed and modernized (Eigen, CMake).
 * `crates/` is a Rust rewrite with a fast multipole method (FMM).
+* `docs/ARCHITECTURE.md` has diagrams of all of the above (structure, time step, FMM, threading, web).
 * `web/` is an interactive browser viewer: the Rust core compiled to WebAssembly and drawn with WebGL2.
 
 ## Model (reduced units)
@@ -108,6 +109,15 @@ Raise `--order` or lower `--theta` for more accuracy: p = 12, θ = 0.4 reaches a
 
 The FMM uses open (non-periodic) boundaries. A periodic box would need lattice sums
 (Ewald/P3M or a periodic FMM), which is a natural next step.
+
+### Multithreading
+
+The Rust core uses all cores by default (rayon, `parallel` feature). Set the
+count with `--threads N`, or build single-threaded with `--no-default-features`.
+Each thread writes only its own particles or tree nodes in a fixed order, so
+results are bitwise identical for any thread count. Speedup on a 10-core
+i9-9820X with 20 threads vs the old serial code: cutoff 5.4×, FMM 5.8×,
+direct 7.6×. Per-core numbers are in `docs/ARCHITECTURE.md` §8.
 
 ## Web viewer
 
