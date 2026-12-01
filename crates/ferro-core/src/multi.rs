@@ -104,6 +104,10 @@ impl Multi {
         self.idx.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
+
     pub fn index(&self, g: [usize; 3]) -> u32 {
         let s = self.p + 1;
         if g.iter().sum::<usize>() > self.p {

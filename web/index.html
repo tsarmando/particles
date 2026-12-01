@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrofluid</title>
+<style>
+  :root { color-scheme: dark; --fg: #d8dbe2; --muted: #8a90a0; --panel: #15171c; --line: #2a2e37; --accent: #e0503a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; display: flex; height: 100vh; font: 13px/1.4 system-ui, sans-serif; color: var(--fg); background: #121317; }
+  canvas { flex: 1; min-width: 0; height: 100%; display: block; cursor: grab; touch-action: none; }
+  aside { width: 290px; padding: 14px 16px; overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); }
+  h1 { font-size: 16px; margin: 0 0 2px; }
+  .sub { color: var(--muted); margin-bottom: 12px; }
+  fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 12px; padding: 8px 10px; }
+  legend { color: var(--muted); padding: 0 4px; }
+  label { display: grid; grid-template-columns: 82px 1fr 44px; align-items: center; gap: 6px; margin: 5px 0; }
+  label.wide { grid-template-columns: 82px 1fr; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  input[type=number], select { width: 100%; background: #1d2027; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 3px 4px; }
+  output { text-align: right; font-variant-numeric: tabular-nums; }
+  .buttons { display: flex; gap: 8px; margin-bottom: 12px; }
+  button { flex: 1; padding: 6px; background: #252932; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 1px 0; } td:last-child { text-align: right; }
+  .note { color: var(--muted); font-size: 12px; }
+  #err { color: #ff8a7a; white-space: pre-wrap; }
+  .legend-bar { height: 8px; border-radius: 4px; background: linear-gradient(90deg, #3366d9, #ccccc7, #e0473a); margin: 4px 0 2px; }
+  .legend-ends { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<aside>
+  <h1>Ferrofluid</h1>
+  <div class="sub">Dipolar soft spheres · Rust → WebAssembly</div>
+
+  <div class="buttons"><button id="pause">Pause</button><button id="reset">Reset</button></div>
+
+  <fieldset><legend>System (Reset to apply)</legend>
+    <label class="wide">Particles <input id="n" type="number" min="10" max="20000" value="1000"></label>
+    <label>Vol. fraction <input id="phi" type="range" min="0.02" max="0.3" step="0.01" value="0.1"><output for="phi"></output></label>
+    <label class="wide">Boundary <select id="boundary"><option value="periodic">periodic</option><option value="walls">walls</option></select></label>
+    <label class="wide">Seed <input id="seed" type="number" value="1"></label>
+  </fieldset>
+
+  <fieldset><legend>Dipole solver</legend>
+    <label class="wide">Method <select id="solver">
+      <option value="cutoff">cutoff (cell list)</option>
+      <option value="fmm">fast multipole</option>
+      <option value="direct">direct O(N²)</option></select></label>
+    <label><span>Cutoff r<sub>c</sub></span> <input id="rc" type="range" min="2" max="6" step="0.5" value="3.5"><output for="rc"></output></label>
+    <div class="note" id="solvernote"></div>
+  </fieldset>
+
+  <fieldset><legend>Physics (live)</legend>
+    <label>Coupling λ <input id="lambda" type="range" min="0" max="8" step="0.1" value="4"><output for="lambda"></output></label>
+    <label>Temperature <input id="kt" type="range" min="0.05" max="3" step="0.05" value="1"><output for="kt"></output></label>
+    <label>Friction γ <input id="gamma" type="range" min="0" max="5" step="0.1" value="1"><output for="gamma"></output></label>
+    <label>Field |H| <input id="field" type="range" min="0" max="5" step="0.1" value="0"><output for="field"></output></label>
+    <label class="wide">Field axis <select id="axis"><option value="2">z (up)</option><option value="0">x</option><option value="1">y</option></select></label>
+    <label>Steps/frame <input id="spf" type="range" min="1" max="40" step="1" value="5"><output for="spf"></output></label>
+  </fieldset>
+
+  <fieldset><legend>State</legend>
+    <table id="stats"></table>
+  </fieldset>
+
+  <div class="note">
+    Color: dipole alignment with the field axis
+    <div class="legend-bar"></div>
+    <div class="legend-ends"><span>anti-aligned</span><span>perpendicular</span><span>aligned</span></div>
+    White cap = north pole, dark cap = south pole. Drag to orbit, scroll to zoom.
+    Units: diameter σ, energy kT. λ = μ₀m²/(4πσ³kT); λ ≳ 3 forms chains.
+  </div>
+  <div id="err"></div>
+</aside>
+<script type="module" src="main.js"></script>
+</body>
+</html>
