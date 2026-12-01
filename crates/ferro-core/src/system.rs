@@ -65,6 +65,8 @@ pub fn side_for_fraction(n: usize, phi: f64) -> f64 {
 }
 
 impl Params {
+    // `!(x > 0.0)` is deliberate: it also rejects NaN.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn validate(&self) -> Result<(), String> {
         let l = self.bx.length();
         if self.n == 0 {
@@ -243,15 +245,13 @@ impl System {
             force[i] += fw;
             force[j] -= fw;
             e.wca += ew;
-            if let Some(rc) = dip_rc {
-                if mu > 0.0 {
-                    let d = pair::switched(pair::dipole(r, mu * u[i], mu * u[j]), r, rc, SWITCH_WIDTH);
-                    force[i] += d.f_i;
-                    force[j] -= d.f_i;
-                    torque[i] += d.t_i;
-                    torque[j] += d.t_j;
-                    e.dipole += d.energy;
-                }
+            if let (Some(rc), true) = (dip_rc, mu > 0.0) {
+                let d = pair::switched(pair::dipole(r, mu * u[i], mu * u[j]), r, rc, SWITCH_WIDTH);
+                force[i] += d.f_i;
+                force[j] -= d.f_i;
+                torque[i] += d.t_i;
+                torque[j] += d.t_j;
+                e.dipole += d.energy;
             }
         });
 
