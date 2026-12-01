@@ -416,9 +416,10 @@ mod tests {
             rot += e.rotational;
         }
         let n = 343.0 * 200.0;
+        let kt = 1.5;
         // Equipartition: 3/2 kT translational, kT rotational (2 axes) per particle.
-        assert!((kin / n / 1.5 - 1.5).abs() < 0.05, "{}", kin / n);
-        assert!((rot / n / 1.0 - 1.5).abs() < 0.05, "{}", rot / n);
+        assert!((kin / n - 1.5 * kt).abs() < 0.05 * 1.5 * kt, "{}", kin / n);
+        assert!((rot / n - kt).abs() < 0.05 * kt, "{}", rot / n);
     }
 
     #[test]

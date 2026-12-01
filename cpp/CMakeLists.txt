@@ -22,6 +22,26 @@ if(NOT TARGET Eigen3::Eigen)
   target_include_directories(Eigen3::Eigen INTERFACE ${eigen_SOURCE_DIR})
 endif()
 
-add_executable(forces src/main.cpp src/octree.cpp src/forces.cpp)
-target_link_libraries(forces PRIVATE Eigen3::Eigen)
+add_library(ferro STATIC src/sim.cpp src/octree.cpp src/forces.cpp)
+target_include_directories(ferro PUBLIC src)
+target_link_libraries(ferro PUBLIC Eigen3::Eigen)
+target_compile_options(ferro PRIVATE -Wall -Wextra)
+
+add_executable(forces src/main.cpp)
+target_link_libraries(forces PRIVATE ferro)
 target_compile_options(forces PRIVATE -Wall -Wextra)
+
+option(FERRO_TESTS "Build unit tests (downloads GoogleTest)" ON)
+if(FERRO_TESTS)
+  enable_testing()
+  include(FetchContent)
+  FetchContent_Declare(googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+  add_executable(ferro_tests tests/test_forces.cpp tests/test_geometry.cpp tests/test_sim.cpp)
+  target_link_libraries(ferro_tests PRIVATE ferro GTest::gtest_main)
+  include(GoogleTest)
+  gtest_discover_tests(ferro_tests)
+endif()

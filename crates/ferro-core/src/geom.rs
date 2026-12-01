@@ -186,4 +186,44 @@ mod tests {
         check(SimBox { boundary: Boundary::Walls, ..b }, 800, 2.1);
         check(SimBox::cube(6.0, Boundary::Periodic), 300, 3.0); // falls back to brute force
     }
+
+    #[test]
+    fn wrap_and_delta_periodic() {
+        let b = SimBox { lo: DVec3::new(-4.0, -1.0, 2.0), hi: DVec3::new(5.0, 7.5, 9.0), boundary: Boundary::Periodic };
+        for p in [DVec3::new(-4.5, 8.0, 1.0), DVec3::new(100.0, -100.0, 33.3), b.hi] {
+            let q = b.wrap(p);
+            for k in 0..3 {
+                assert!(q[k] >= b.lo[k] && q[k] < b.hi[k], "{p:?} -> {q:?}");
+                let s = (p[k] - q[k]) / b.length()[k];
+                assert!((s - s.round()).abs() < 1e-9);
+            }
+        }
+        let d = b.delta(DVec3::new(4.9, 7.4, 8.9), DVec3::new(-3.9, -0.9, 2.1));
+        assert!((d - DVec3::splat(-0.2)).length() < 1e-12);
+    }
+
+    #[test]
+    fn walls_do_not_wrap() {
+        let b = SimBox::cube(10.0, Boundary::Walls);
+        let p = DVec3::new(7.0, -9.0, 0.0);
+        assert_eq!(b.wrap(p), p);
+        assert_eq!(b.delta(DVec3::new(4.9, 0.0, 0.0), DVec3::new(-4.9, 0.0, 0.0)).x, 9.8);
+        assert!((b.volume() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cell_list_handles_tiny_and_empty_inputs() {
+        let b = SimBox::cube(10.0, Boundary::Periodic);
+        let mut count = 0;
+        for_each_pair(&[], &b, 3.0, |_, _, _| count += 1);
+        for_each_pair(&[DVec3::ZERO], &b, 3.0, |_, _, _| count += 1);
+        assert_eq!(count, 0);
+        // Two particles across the periodic boundary are neighbors.
+        for_each_pair(&[DVec3::new(-4.9, 0.0, 0.0), DVec3::new(4.9, 0.0, 0.0)], &b, 1.0, |i, j, r| {
+            assert_eq!((i, j), (0, 1));
+            assert!((r.x - 0.2).abs() < 1e-12);
+            count += 1;
+        });
+        assert_eq!(count, 1);
+    }
 }

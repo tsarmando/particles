@@ -69,3 +69,58 @@ impl Rng {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_seed_same_stream() {
+        let (mut a, mut b, mut c) = (Rng::new(42), Rng::new(42), Rng::new(43));
+        let xa: Vec<u64> = (0..10).map(|_| a.next_u64()).collect();
+        let xb: Vec<u64> = (0..10).map(|_| b.next_u64()).collect();
+        let xc: Vec<u64> = (0..10).map(|_| c.next_u64()).collect();
+        assert_eq!(xa, xb);
+        assert_ne!(xa, xc);
+    }
+
+    #[test]
+    fn uniform_in_unit_interval_with_right_mean() {
+        let mut r = Rng::new(1);
+        let n = 200_000;
+        let mut sum = 0.0;
+        for _ in 0..n {
+            let x = r.uniform();
+            assert!((0.0..1.0).contains(&x));
+            sum += x;
+        }
+        assert!((sum / n as f64 - 0.5).abs() < 0.005);
+    }
+
+    #[test]
+    fn normal_has_zero_mean_unit_variance() {
+        let mut r = Rng::new(2);
+        let n = 200_000;
+        let xs: Vec<f64> = (0..n).map(|_| r.normal()).collect();
+        let mean = xs.iter().sum::<f64>() / n as f64;
+        let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64;
+        assert!(mean.abs() < 0.01, "{mean}");
+        assert!((var - 1.0).abs() < 0.01, "{var}");
+    }
+
+    #[test]
+    fn unit_vectors_are_unit_and_isotropic() {
+        let mut r = Rng::new(3);
+        let n = 100_000;
+        let mut sum = glam::DVec3::ZERO;
+        let mut zz = 0.0;
+        for _ in 0..n {
+            let u = r.unit_vector();
+            assert!((u.length() - 1.0).abs() < 1e-12);
+            sum += u;
+            zz += u.z * u.z;
+        }
+        assert!((sum / n as f64).length() < 0.01);
+        assert!((zz / n as f64 - 1.0 / 3.0).abs() < 0.005); // <u_z^2> = 1/3
+    }
+}

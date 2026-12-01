@@ -176,4 +176,50 @@ mod tests {
         let approx: f64 = (0..m.len()).map(|i| a[i] * mono[i] / m.inv_fact[i]).sum();
         assert!((approx - 1.0 / (x + h).length()).abs() < 1e-11);
     }
+
+    #[test]
+    fn table_sizes() {
+        for p in 2..=10 {
+            let m = Multi::new(p);
+            assert_eq!(m.len(), (p + 1) * (p + 2) * (p + 3) / 6);
+            assert_eq!(m.idx[0], [0, 0, 0]);
+            // Degree-sorted, so the recurrence can run in index order.
+            assert!(m.deg.windows(2).all(|w| w[0] <= w[1]));
+        }
+    }
+
+    #[test]
+    fn multipole_shift_is_exact_for_a_single_dipole() {
+        // P2M at c1 then M2M to c2 must equal P2M directly at c2 (the shift is
+        // exact for moments up to the truncation order).
+        let m = Multi::new(6);
+        let n = m.len();
+        let (y, mom) = (DVec3::new(0.3, -0.2, 0.1), DVec3::new(0.7, 0.1, -0.4));
+        let p2m = |c: DVec3| {
+            let mut mono = vec![0.0; n];
+            m.scaled_monomials(y - c, &mut mono);
+            let mut q = vec![0.0; n];
+            for b in 1..n {
+                for k in 0..3 {
+                    let d = m.down1[b][k];
+                    if d != NONE {
+                        q[b] += mom[k] * mono[d as usize];
+                    }
+                }
+            }
+            q
+        };
+        let (c1, c2) = (DVec3::new(0.25, -0.25, 0.25), DVec3::new(0.5, -0.5, 0.0));
+        let q1 = p2m(c1);
+        let mut mono = vec![0.0; n];
+        m.scaled_monomials(c1 - c2, &mut mono);
+        let mut q2 = vec![0.0; n];
+        for &(lo, hi, d) in &m.shift {
+            q2[hi as usize] += q1[lo as usize] * mono[d as usize];
+        }
+        let direct = p2m(c2);
+        for i in 0..n {
+            assert!((q2[i] - direct[i]).abs() < 1e-13, "term {i}");
+        }
+    }
 }

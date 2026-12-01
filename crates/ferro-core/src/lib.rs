@@ -9,4 +9,5 @@ pub mod system;
 pub use glam::DVec3;
 pub use geom::{Boundary, SimBox};
 pub use fmm::FmmParams;
+pub use pair::WCA_CUT;
 pub use system::{side_for_fraction, Energies, Params, Solver, System};
