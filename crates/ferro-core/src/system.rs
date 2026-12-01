@@ -4,7 +4,8 @@
 //! mu0/(4 pi) = 1. Each particle carries a dipole of magnitude sqrt(lambda),
 //! where lambda = mu0 m^2 / (4 pi sigma^3 kT) is the dipolar coupling constant.
 use crate::fmm::{dipole_direct, DipoleResult, Fmm, FmmParams};
-use crate::geom::{for_each_pair, Boundary, SimBox};
+use crate::geom::{for_each_neighbor, for_each_pair, Boundary, CellList, SimBox};
+use crate::par;
 use crate::pair::{self, WCA_CUT};
 use crate::rng::Rng;
 use glam::{DQuat, DVec3};
@@ -239,21 +240,51 @@ impl System {
             _ => None,
         };
         let rcut = dip_rc.unwrap_or(WCA_CUT).max(WCA_CUT);
-        let (force, torque, u) = (&mut self.force, &mut self.torque, &self.u);
-        for_each_pair(&self.pos, &p.bx, rcut, |i, j, r| {
-            let (fw, ew) = pair::wca(r, 1.0);
-            force[i] += fw;
-            force[j] -= fw;
-            e.wca += ew;
-            if let (Some(rc), true) = (dip_rc, mu > 0.0) {
-                let d = pair::switched(pair::dipole(r, mu * u[i], mu * u[j]), r, rc, SWITCH_WIDTH);
-                force[i] += d.f_i;
-                force[j] -= d.f_i;
-                torque[i] += d.t_i;
-                torque[j] += d.t_j;
-                e.dipole += d.energy;
+        let dip_mu = if dip_rc.is_some() { mu } else { 0.0 };
+        if par::PARALLEL {
+            // One task per particle over its neighbors (each pair seen from
+            // both sides): no shared writes, same result for any thread count.
+            let (pos, u, bx) = (&self.pos, &self.u, &p.bx);
+            let cl = CellList::new(pos, bx, rcut);
+            let parts = par::map_range(n, |i| {
+                let (mut f, mut t, mut ew, mut ed) = (DVec3::ZERO, DVec3::ZERO, 0.0, 0.0);
+                for_each_neighbor(cl.as_ref(), i, pos, bx, rcut, |j, r| {
+                    let (fw, w) = pair::wca(r, 1.0);
+                    f += fw;
+                    ew += 0.5 * w;
+                    if let (Some(rc), true) = (dip_rc, dip_mu > 0.0) {
+                        let d = pair::switched(pair::dipole(r, dip_mu * u[i], dip_mu * u[j]), r, rc, SWITCH_WIDTH);
+                        f += d.f_i;
+                        t += d.t_i;
+                        ed += 0.5 * d.energy;
+                    }
+                });
+                (f, t, ew, ed)
+            });
+            for (i, (f, t, ew, ed)) in parts.into_iter().enumerate() {
+                self.force[i] = f;
+                self.torque[i] = t;
+                e.wca += ew;
+                e.dipole += ed;
             }
-        });
+        } else {
+            // Single thread: visit each pair once and apply Newton's third law.
+            let (force, torque, u) = (&mut self.force, &mut self.torque, &self.u);
+            for_each_pair(&self.pos, &p.bx, rcut, |i, j, r| {
+                let (fw, ew) = pair::wca(r, 1.0);
+                force[i] += fw;
+                force[j] -= fw;
+                e.wca += ew;
+                if let (Some(rc), true) = (dip_rc, dip_mu > 0.0) {
+                    let d = pair::switched(pair::dipole(r, dip_mu * u[i], dip_mu * u[j]), r, rc, SWITCH_WIDTH);
+                    force[i] += d.f_i;
+                    force[j] -= d.f_i;
+                    torque[i] += d.t_i;
+                    torque[j] += d.t_j;
+                    e.dipole += d.energy;
+                }
+            });
+        }
 
         if p.bx.boundary == Boundary::Walls {
             for i in 0..n {
@@ -429,5 +460,79 @@ mod tests {
         s.run(3000);
         // Langevin parameter alpha = mu H / kT = sqrt(2) * 3 ~ 4.2 -> L(alpha) ~ 0.76.
         assert!(s.magnetization().z > 0.6, "{:?}", s.magnetization());
+    }
+
+    #[test]
+    fn forces_match_pairwise_reference() {
+        // Whichever path compute_forces takes (per-particle when threaded,
+        // pairwise otherwise), it must match a plain pairwise sum.
+        for boundary in [Boundary::Periodic, Boundary::Walls] {
+            let p = Params { n: 400, bx: SimBox::cube(11.0, boundary), lambda: 3.0, ..Default::default() };
+            let mut s = System::new(p).unwrap();
+            s.run(50);
+            s.compute_forces();
+            let rc = 4.0;
+            let mu = p.lambda.sqrt();
+            let mut f = vec![DVec3::ZERO; p.n];
+            let mut t = vec![DVec3::ZERO; p.n];
+            let mut ed = 0.0;
+            for i in 0..p.n {
+                for j in i + 1..p.n {
+                    let r = p.bx.delta(s.pos[i], s.pos[j]);
+                    if r.length() >= rc {
+                        continue;
+                    }
+                    let d = pair::switched(pair::dipole(r, mu * s.u[i], mu * s.u[j]), r, rc, SWITCH_WIDTH);
+                    let (fw, _) = pair::wca(r, 1.0);
+                    f[i] += d.f_i + fw;
+                    f[j] -= d.f_i + fw;
+                    t[i] += d.t_i;
+                    t[j] += d.t_j;
+                    ed += d.energy;
+                }
+            }
+            if !p.bx.periodic() {
+                for i in 0..p.n {
+                    for k in 0..3 {
+                        f[i][k] += pair::wca_wall(s.pos[i][k] - p.bx.lo[k], 0.5).0 - pair::wca_wall(p.bx.hi[k] - s.pos[i][k], 0.5).0;
+                    }
+                }
+            }
+            for i in 0..p.n {
+                assert!((s.force[i] - f[i]).length() < 1e-9 * (1.0 + f[i].length()), "{boundary:?} f[{i}]");
+                assert!((s.torque[i] - t[i]).length() < 1e-9 * (1.0 + t[i].length()));
+            }
+            assert!((s.energies().dipole - ed).abs() < 1e-9 * ed.abs());
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn results_do_not_depend_on_thread_count() {
+        let fmm = Solver::Fmm(FmmParams::default());
+        for (bx, solver) in [
+            (SimBox::cube(12.0, Boundary::Periodic), Solver::Cutoff { rc: 4.0 }),
+            (SimBox::cube(12.0, Boundary::Walls), Solver::Direct),
+            (SimBox::cube(12.0, Boundary::Walls), fmm),
+        ] {
+            let p = Params { n: 800, bx, solver, ..Default::default() };
+            let run = |threads| {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                pool.install(|| {
+                    let mut s = System::new(p).unwrap();
+                    s.run(30);
+                    let e = s.energies().total();
+                    (s.pos, s.u, e)
+                })
+            };
+            let one = run(1);
+            for threads in [3, 8] {
+                let many = run(threads);
+                // Bitwise equal, not just close.
+                assert_eq!(one.0, many.0, "{solver:?} positions, {threads} threads");
+                assert_eq!(one.1, many.1);
+                assert_eq!(one.2.to_bits(), many.2.to_bits());
+            }
+        }
     }
 }

@@ -59,89 +59,175 @@ impl SimBox {
     }
 }
 
-/// Visit every pair (i < j) closer than `rcut`, calling `f(i, j, r_i - r_j)`.
-/// Uses a cell list with a half stencil, so each pair is visited once.
-/// For periodic boxes `rcut` must be <= half the smallest box side.
-pub fn for_each_pair<F: FnMut(usize, usize, DVec3)>(pos: &[DVec3], bx: &SimBox, rcut: f64, mut f: F) {
-    let n = pos.len();
-    let l = bx.length();
-    let rc2 = rcut * rcut;
-    let nc = [0, 1, 2].map(|k| ((l[k] / rcut).floor() as usize).clamp(1, 64));
-    if bx.periodic() && nc.iter().any(|&c| c < 3) || n < 32 {
-        // Box too small for a periodic cell list (or too few particles to bother).
-        for i in 0..n {
-            for j in i + 1..n {
-                let r = bx.delta(pos[i], pos[j]);
-                if r.length_squared() < rc2 {
-                    f(i, j, r);
+/// Particles binned into cubic-ish cells at least `rcut` wide (counting sort).
+pub struct CellList {
+    nc: [usize; 3],
+    periodic: bool,
+    rc2: f64,
+    /// Particles of cell c are order[start[c]..start[c + 1]].
+    start: Vec<usize>,
+    order: Vec<usize>,
+    /// Cell of each particle.
+    cell: Vec<[usize; 3]>,
+}
+
+/// Forward half of the 26 neighbor offsets: each neighboring cell pair once.
+const HALF: [[i32; 3]; 13] = [
+    [1, 0, 0], [-1, 1, 0], [0, 1, 0], [1, 1, 0],
+    [-1, -1, 1], [0, -1, 1], [1, -1, 1], [-1, 0, 1], [0, 0, 1], [1, 0, 1],
+    [-1, 1, 1], [0, 1, 1], [1, 1, 1],
+];
+
+impl CellList {
+    /// Returns None when a cell list doesn't pay off or isn't valid (fewer
+    /// than 3 cells along a periodic axis, where images would be double counted);
+    /// callers then fall back to checking all pairs.
+    pub fn new(pos: &[DVec3], bx: &SimBox, rcut: f64) -> Option<Self> {
+        let n = pos.len();
+        let l = bx.length();
+        let nc = [0, 1, 2].map(|k| ((l[k] / rcut).floor() as usize).clamp(1, 64));
+        if (bx.periodic() && nc.iter().any(|&c| c < 3)) || n < 32 {
+            return None;
+        }
+        let cs = DVec3::new(l.x / nc[0] as f64, l.y / nc[1] as f64, l.z / nc[2] as f64);
+        let cell: Vec<[usize; 3]> = pos
+            .iter()
+            .map(|&p| {
+                let c = ((p - bx.lo) / cs).floor();
+                [0, 1, 2].map(|k| (c[k].max(0.0) as usize).min(nc[k] - 1))
+            })
+            .collect();
+        let ncells = nc[0] * nc[1] * nc[2];
+        let lin = |c: [usize; 3]| (c[2] * nc[1] + c[1]) * nc[0] + c[0];
+        let mut start = vec![0usize; ncells + 1];
+        for &c in &cell {
+            start[lin(c) + 1] += 1;
+        }
+        for c in 0..ncells {
+            start[c + 1] += start[c];
+        }
+        let mut fill = start.clone();
+        let mut order = vec![0usize; n];
+        for (i, &c) in cell.iter().enumerate() {
+            let c = lin(c);
+            order[fill[c]] = i;
+            fill[c] += 1;
+        }
+        Some(CellList { nc, periodic: bx.periodic(), rc2: rcut * rcut, start, order, cell })
+    }
+
+    fn lin(&self, c: [usize; 3]) -> usize {
+        (c[2] * self.nc[1] + c[1]) * self.nc[0] + c[0]
+    }
+
+    fn members(&self, c: usize) -> &[usize] {
+        &self.order[self.start[c]..self.start[c + 1]]
+    }
+
+    /// Neighbor cell of `c` at `off`, wrapping if periodic; None past a wall.
+    fn offset(&self, c: [usize; 3], off: [i32; 3]) -> Option<usize> {
+        let mut nb = [0usize; 3];
+        for k in 0..3 {
+            let v = c[k] as i32 + off[k];
+            let m = self.nc[k] as i32;
+            nb[k] = if self.periodic {
+                v.rem_euclid(m) as usize
+            } else if v < 0 || v >= m {
+                return None;
+            } else {
+                v as usize
+            };
+        }
+        Some(self.lin(nb))
+    }
+
+    /// Visit each pair (i < j) closer than rcut once (half stencil).
+    pub fn for_each_pair<F: FnMut(usize, usize, DVec3)>(&self, pos: &[DVec3], bx: &SimBox, mut f: F) {
+        let mut visit = |i: usize, j: usize| {
+            let r = bx.delta(pos[i], pos[j]);
+            if r.length_squared() < self.rc2 {
+                if i < j { f(i, j, r) } else { f(j, i, -r) }
+            }
+        };
+        for cz in 0..self.nc[2] {
+            for cy in 0..self.nc[1] {
+                for cx in 0..self.nc[0] {
+                    let c3 = [cx, cy, cz];
+                    let a = self.members(self.lin(c3));
+                    for (k, &i) in a.iter().enumerate() {
+                        for &j in &a[k + 1..] {
+                            visit(i, j);
+                        }
+                    }
+                    for off in HALF {
+                        if let Some(c2) = self.offset(c3, off) {
+                            for &i in a {
+                                for &j in self.members(c2) {
+                                    visit(i, j);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        return;
-    }
-    let cs = DVec3::new(l.x / nc[0] as f64, l.y / nc[1] as f64, l.z / nc[2] as f64);
-    let cell_of = |p: DVec3| -> [usize; 3] {
-        let c = ((p - bx.lo) / cs).floor();
-        [0, 1, 2].map(|k| (c[k].max(0.0) as usize).min(nc[k] - 1))
-    };
-    let lin = |c: [usize; 3]| (c[2] * nc[1] + c[1]) * nc[0] + c[0];
-    let ncells = nc[0] * nc[1] * nc[2];
-
-    // Counting sort of particles by cell.
-    let mut start = vec![0usize; ncells + 1];
-    let cells: Vec<usize> = pos.iter().map(|&p| lin(cell_of(p))).collect();
-    for &c in &cells {
-        start[c + 1] += 1;
-    }
-    for c in 0..ncells {
-        start[c + 1] += start[c];
-    }
-    let mut fill = start.clone();
-    let mut order = vec![0usize; n];
-    for (i, &c) in cells.iter().enumerate() {
-        order[fill[c]] = i;
-        fill[c] += 1;
     }
 
-    const HALF: [[i32; 3]; 13] = [
-        [1, 0, 0], [-1, 1, 0], [0, 1, 0], [1, 1, 0],
-        [-1, -1, 1], [0, -1, 1], [1, -1, 1], [-1, 0, 1], [0, 0, 1], [1, 0, 1],
-        [-1, 1, 1], [0, 1, 1], [1, 1, 1],
-    ];
-    for cz in 0..nc[2] {
-        for cy in 0..nc[1] {
-            for cx in 0..nc[0] {
-                let c = lin([cx, cy, cz]);
-                let a = &order[start[c]..start[c + 1]];
-                for (k, &i) in a.iter().enumerate() {
-                    for &j in &a[k + 1..] {
-                        let r = bx.delta(pos[i], pos[j]);
-                        if r.length_squared() < rc2 {
-                            if i < j { f(i, j, r) } else { f(j, i, -r) }
+    /// Visit every neighbor j != i of particle i closer than rcut, as
+    /// `f(j, r_i - r_j)`. Each pair is seen from both sides, which makes this
+    /// safe to call for different i on different threads.
+    pub fn for_each_neighbor<F: FnMut(usize, DVec3)>(&self, i: usize, pos: &[DVec3], bx: &SimBox, mut f: F) {
+        let c = self.cell[i];
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(c2) = self.offset(c, [dx, dy, dz]) {
+                        for &j in self.members(c2) {
+                            if j != i {
+                                let r = bx.delta(pos[i], pos[j]);
+                                if r.length_squared() < self.rc2 {
+                                    f(j, r);
+                                }
+                            }
                         }
                     }
                 }
-                'stencil: for off in HALF {
-                    let mut nb = [0usize; 3];
-                    for k in 0..3 {
-                        let v = [cx, cy, cz][k] as i32 + off[k];
-                        let m = nc[k] as i32;
-                        if bx.periodic() {
-                            nb[k] = v.rem_euclid(m) as usize;
-                        } else if v < 0 || v >= m {
-                            continue 'stencil;
-                        } else {
-                            nb[k] = v as usize;
-                        }
+            }
+        }
+    }
+}
+
+/// Visit every pair (i < j) closer than `rcut`, calling `f(i, j, r_i - r_j)`.
+/// For periodic boxes `rcut` must be <= half the smallest box side.
+pub fn for_each_pair<F: FnMut(usize, usize, DVec3)>(pos: &[DVec3], bx: &SimBox, rcut: f64, mut f: F) {
+    match CellList::new(pos, bx, rcut) {
+        Some(cl) => cl.for_each_pair(pos, bx, f),
+        None => {
+            let rc2 = rcut * rcut;
+            for i in 0..pos.len() {
+                for j in i + 1..pos.len() {
+                    let r = bx.delta(pos[i], pos[j]);
+                    if r.length_squared() < rc2 {
+                        f(i, j, r);
                     }
-                    let c2 = lin(nb);
-                    for &i in a {
-                        for &j in &order[start[c2]..start[c2 + 1]] {
-                            let r = bx.delta(pos[i], pos[j]);
-                            if r.length_squared() < rc2 {
-                                if i < j { f(i, j, r) } else { f(j, i, -r) }
-                            }
-                        }
+                }
+            }
+        }
+    }
+}
+
+/// Visit the neighbors of particle i (j != i, |r| < rcut) from a prebuilt
+/// cell list, or by scanning all particles if there is none.
+pub fn for_each_neighbor<F: FnMut(usize, DVec3)>(cl: Option<&CellList>, i: usize, pos: &[DVec3], bx: &SimBox, rcut: f64, mut f: F) {
+    match cl {
+        Some(cl) => cl.for_each_neighbor(i, pos, bx, f),
+        None => {
+            let rc2 = rcut * rcut;
+            for j in 0..pos.len() {
+                if j != i {
+                    let r = bx.delta(pos[i], pos[j]);
+                    if r.length_squared() < rc2 {
+                        f(j, r);
                     }
                 }
             }
@@ -225,5 +311,31 @@ mod tests {
             count += 1;
         });
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn neighbor_walk_matches_pair_walk() {
+        for boundary in [Boundary::Periodic, Boundary::Walls] {
+            let bx = SimBox { lo: DVec3::new(-4.0, -1.0, 2.0), hi: DVec3::new(5.0, 7.5, 9.0), boundary };
+            let mut rng = Rng::new(8);
+            let l = bx.length();
+            let pos: Vec<DVec3> = (0..700).map(|_| bx.lo + l * DVec3::new(rng.uniform(), rng.uniform(), rng.uniform())).collect();
+            let mut pairs = vec![];
+            for_each_pair(&pos, &bx, 2.1, |i, j, _| pairs.push((i, j)));
+            let cl = CellList::new(&pos, &bx, 2.1);
+            assert!(cl.is_some());
+            let mut from_neighbors = vec![];
+            for i in 0..pos.len() {
+                for_each_neighbor(cl.as_ref(), i, &pos, &bx, 2.1, |j, r| {
+                    assert!((r - bx.delta(pos[i], pos[j])).length() < 1e-12);
+                    if i < j {
+                        from_neighbors.push((i, j));
+                    }
+                });
+            }
+            pairs.sort();
+            from_neighbors.sort();
+            assert_eq!(pairs, from_neighbors);
+        }
     }
 }
