@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/ferro-core", "crates/ferro-cli", "crates/ferro-web"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
