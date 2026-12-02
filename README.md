@@ -1,5 +1,7 @@
 # Ferrofluid simulation
 
+[![CI](https://github.com/tsarmando/particles/actions/workflows/ci.yml/badge.svg)](https://github.com/tsarmando/particles/actions/workflows/ci.yml)
+
 ![Web viewer: 800 dipolar particles forming chains along an applied field](web/screenshot.png)
 
 Molecular dynamics of a ferrofluid: single-domain magnetic nanoparticles in a
