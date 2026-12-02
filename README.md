@@ -34,11 +34,12 @@ form chains, and an applied field aligns the chains with it.
   image, octree queries vs brute force on an anisotropic off-center box (regression tests for
   the original z and y bugs: reintroducing the z bug fails 6 tests), periodic neighbor search,
   NVE energy conservation, equipartition, unit orientations.
-* Rust (`cargo test --release`, 40 tests): the same physics checks, plus RNG statistics, the
-  cell list, multipole shift exactness, FMM vs direct (uniform and clustered, error falling with
-  order, translation invariance, degenerate inputs), parameter validation, determinism by seed,
-  Newton's third law and momentum conservation for every solver, cross-solver agreement, walls,
-  and the Zeeman term.
+* Rust (`cargo test --release`, 51 tests; 3 more `--ignored` tuning scans): the same physics
+  checks, plus RNG statistics, the cell list, multipole shift exactness, FMM vs direct (uniform
+  and clustered, error falling with order, translation invariance, degenerate inputs), Ewald/PME
+  (below), parameter validation, determinism by seed and across thread counts, Newton's third
+  law and momentum conservation for every solver, cross-solver agreement, walls, and the Zeeman
+  term.
 
 ## Bugs fixed in the original C++
 
@@ -72,6 +73,7 @@ cargo test --release                       # physics + solver tests
 cargo run --release --bin ferro -- run -n 2000 --phi 0.1 --lambda 4 --field 0 0 2 \
     --steps 20000 --out traj.xyz           # periodic box, cutoff solver
 cargo run --release --bin ferro -- run -n 5000 --boundary walls --solver fmm --lambda 4
+cargo run --release --bin ferro -- run -n 8000 --solver pme --lambda 4   # periodic Ewald
 cargo run --release --bin ferro -- fmm-check -n 4000 16000 64000
 ```
 
@@ -85,6 +87,7 @@ Dipole solvers:
 | `cutoff` | periodic or walls | O(N)  | smoothly switched off over [rc−1, rc]; cell list |
 | `direct` | walls            | O(N²) | exact reference |
 | `fmm`    | walls            | O(N)  | Cartesian Taylor FMM with a dual-tree walk |
+| `pme`    | periodic         | O(N log N) | full Ewald sum: erfc-screened pairs within rc + smooth particle-mesh Ewald |
 
 ### Fast multipole method
 
@@ -107,8 +110,39 @@ Accuracy and speed against the direct sum (one core, φ = 0.1, defaults p = 5, �
 
 Raise `--order` or lower `--theta` for more accuracy: p = 12, θ = 0.4 reaches about 1e-10.
 
-The FMM uses open (non-periodic) boundaries. A periodic box would need lattice sums
-(Ewald/P3M or a periodic FMM), which is a natural next step.
+The FMM uses open (non-periodic) boundaries; use `pme` for a periodic box.
+
+### Ewald summation (PME)
+
+Dipole interactions fall off as 1/r³, so in a periodic box the sum over images
+converges only conditionally. A cutoff (even a smooth one) changes the physics, for
+example the response to a field and the chain statistics. The `pme` solver computes
+the full periodic sum (tinfoil boundary conditions) by Ewald splitting:
+
+* **real space:** the bare interaction screened by erfc(αr), summed within rc
+  (`pair::dipole_ewald_real`, in the cell-list loop);
+* **reciprocal space:** smooth particle-mesh Ewald (`pme.rs`). Each dipole is spread onto
+  a mesh as m·∇W, with W a product of order-p cardinal B-splines. A real-to-complex
+  3D FFT, a multiply by the influence function, and an inverse FFT give the mesh potential.
+  Fields come from ∇W, and forces from the B-spline Hessian;
+* **self term:** −(2α³/3√π) Σ|m|².
+
+`--tol` sets α from rc (truncation factor of the screened *force* tensor at rc). It also sets
+the mesh so the B-spline interpolation error, which scales as (α·h)^p, stays below tol.
+
+How it's validated:
+
+* α-invariance of the converged Ewald sum;
+* agreement with a brute-force spherical lattice sum minus the surface term;
+* PME vs an exact k-space sum on fluid-like configurations;
+* force = −∇U;
+* independence of rc in full simulations;
+* NVE energy conservation.
+
+At the defaults (rc = 4, tol 1e-4, p = 8) the force error relative to the total dipolar
+force is about 1e-5, and NVE drift is the same as with the cutoff solver (set by the
+time step). Speed on 20 threads: N = 1000 at 270 steps/s, N = 8000 at 35 steps/s, N = 27000 at
+11 steps/s. That's about 2.5–4× the cost of the cutoff solver.
 
 ### Multithreading
 
@@ -128,6 +162,7 @@ cargo install wasm-bindgen-cli --version <same as wasm-bindgen in Cargo.lock>
 python3 -m http.server -d web 8000         # open http://localhost:8000
 ```
 
-Live controls: λ, temperature, friction, field strength/axis, steps per frame. Reset is needed
+Solvers in the browser: cutoff, Ewald/PME (periodic), FMM and direct (walls). The web build is
+single-threaded. Live controls: λ, temperature, friction, field strength/axis, steps per frame. Reset is needed
 to change N, the volume fraction, or the boundary. The solver can switch live.
 Color shows alignment with the field axis; white and dark caps mark the north and south poles.

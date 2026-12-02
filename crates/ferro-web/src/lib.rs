@@ -1,5 +1,5 @@
 //! WebAssembly bindings for the ferrofluid simulation.
-use ferro_core::{side_for_fraction, Boundary, DVec3, FmmParams, Params, SimBox, Solver, System};
+use ferro_core::{side_for_fraction, Boundary, DVec3, FmmParams, Params, PmeParams, SimBox, Solver, System};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -12,14 +12,15 @@ fn solver_from(name: &str, rc: f64) -> Result<Solver, JsError> {
         "cutoff" => Ok(Solver::Cutoff { rc }),
         "direct" => Ok(Solver::Direct),
         "fmm" => Ok(Solver::Fmm(FmmParams::default())),
+        "pme" => Ok(Solver::Pme(PmeParams { rc, ..Default::default() })),
         _ => Err(JsError::new(&format!("unknown solver {name}"))),
     }
 }
 
 #[wasm_bindgen]
 impl Sim {
-    /// Create a simulation. `solver` is "cutoff", "direct" or "fmm"; the last
-    /// two need `walls = true`.
+    /// Create a simulation. `solver` is "cutoff", "pme", "direct" or "fmm";
+    /// "pme" needs a periodic box, "direct" and "fmm" need `walls = true`.
     #[wasm_bindgen(constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(n: usize, phi: f64, walls: bool, solver: &str, rc: f64, lambda: f64, kt: f64, gamma: f64, seed: u64) -> Result<Sim, JsError> {

@@ -23,13 +23,16 @@ function fieldVec() {
   return v;
 }
 
+// Which boundary each solver needs: cutoff works with either.
+const NEEDS = { pme: 'periodic', fmm: 'walls', direct: 'walls' };
+
 function syncSolverUI() {
   const s = $('solver').value;
-  $('rc').disabled = s !== 'cutoff';
-  // Direct and FMM are open-space sums, so they need a walled box.
-  if (s !== 'cutoff' && $('boundary').value === 'periodic') $('boundary').value = 'walls';
+  $('rc').disabled = !(s === 'cutoff' || s === 'pme');
+  if (NEEDS[s]) $('boundary').value = NEEDS[s];
   $('solvernote').textContent = {
-    cutoff: 'Dipoles smoothly truncated at rc. O(N). Works with periodic boxes.',
+    cutoff: 'Dipoles smoothly truncated at rc. O(N). Periodic or walls.',
+    pme: 'Full periodic Ewald sum: real space within rc + particle-mesh FFT. O(N log N). Periodic box.',
     fmm: 'Fast multipole (order 5, θ = 0.7): all pairs, O(N). Walled box.',
     direct: 'Exact all-pairs sum, O(N²). Slow beyond ~2000 particles. Walled box.',
   }[s];
@@ -57,7 +60,7 @@ $('gamma').addEventListener('input', live(() => sim.set_gamma(num('gamma'))));
 const setField = live(() => { const f = fieldVec(); sim.set_field(f[0], f[1], f[2]); });
 $('field').addEventListener('input', setField);
 $('axis').addEventListener('change', setField);
-$('rc').addEventListener('change', live(() => sim.set_solver('cutoff', num('rc'))));
+$('rc').addEventListener('change', live(() => sim.set_solver($('solver').value, num('rc'))));
 $('solver').addEventListener('change', () => {
   const before = $('boundary').value;
   syncSolverUI();
@@ -65,7 +68,8 @@ $('solver').addEventListener('change', () => {
   live(() => sim.set_solver($('solver').value, num('rc')))();
 });
 $('boundary').addEventListener('change', () => {
-  if ($('boundary').value === 'periodic' && $('solver').value !== 'cutoff') $('solver').value = 'cutoff';
+  const need = NEEDS[$('solver').value];
+  if (need && need !== $('boundary').value) $('solver').value = 'cutoff';
   reset();
 });
 $('reset').addEventListener('click', reset);

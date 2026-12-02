@@ -55,6 +55,36 @@ pub fn switched(p: Pair, r: DVec3, rc: f64, width: f64) -> Pair {
     }
 }
 
+/// Real-space part of the dipolar Ewald sum: the bare interaction screened by
+/// erfc(alpha r). With r = r_i - r_j:
+///   U = (mi.mj) B(r) - (mi.r)(mj.r) C(r)
+///   B = [erfc(ar) + (2ar/sqrt(pi)) e^(-a^2 r^2)] / r^3
+///   C = [3 erfc(ar) + (2ar/sqrt(pi)) (3 + 2a^2 r^2) e^(-a^2 r^2)] / r^5
+///   D = [15 erfc(ar) + (2ar/sqrt(pi)) (15 + 10a^2 r^2 + 4a^4 r^4) e^(-a^2 r^2)] / r^7
+/// using B' = -r C and C' = -r D. As alpha -> 0 this is `dipole`.
+#[inline]
+pub fn dipole_ewald_real(r: DVec3, mi: DVec3, mj: DVec3, alpha: f64) -> Pair {
+    let d2 = r.length_squared();
+    let d = d2.sqrt();
+    let ar = alpha * d;
+    let a2r2 = ar * ar;
+    let g = 2.0 * ar / std::f64::consts::PI.sqrt() * (-a2r2).exp();
+    let erfc = libm::erfc(ar);
+    let inv2 = 1.0 / d2;
+    let b = (erfc + g) * inv2 / d;
+    let c = (3.0 * erfc + g * (3.0 + 2.0 * a2r2)) * inv2 * inv2 / d;
+    let dd = (15.0 * erfc + g * (15.0 + a2r2 * (10.0 + 4.0 * a2r2))) * inv2 * inv2 * inv2 / d;
+    let (ai, aj, mm) = (mi.dot(r), mj.dot(r), mi.dot(mj));
+    let e_i = c * aj * r - b * mj; // field of j at i
+    let e_j = c * ai * r - b * mi;
+    Pair {
+        f_i: c * (mm * r + aj * mi + ai * mj) - dd * ai * aj * r,
+        t_i: mi.cross(e_i),
+        t_j: mj.cross(e_j),
+        energy: mm * b - ai * aj * c,
+    }
+}
+
 pub const WCA_CUT: f64 = 1.122_462_048_309_373; // 2^(1/6)
 
 /// Weeks-Chandler-Andersen repulsion (LJ cut and shifted at its minimum),
@@ -211,5 +241,34 @@ mod tests {
         }
         assert_eq!(wca_wall(0.6, 0.5), (0.0, 0.0));
         assert!(wca_wall(-1.0, 0.5).0.is_finite());
+    }
+
+    #[test]
+    fn ewald_real_kernel() {
+        let r = DVec3::new(1.3, -0.4, 0.7);
+        let (mi, mj) = (DVec3::new(0.3, 1.1, -0.5), DVec3::new(-0.8, 0.2, 0.9));
+        // alpha -> 0 recovers the bare interaction.
+        let (a, b) = (dipole_ewald_real(r, mi, mj, 1e-9), dipole(r, mi, mj));
+        assert!((a.energy - b.energy).abs() < 1e-12 && (a.f_i - b.f_i).length() < 1e-12);
+        assert!((a.t_i - b.t_i).length() < 1e-12 && (a.t_j - b.t_j).length() < 1e-12);
+        // Force = -grad U and torque = -dU/dtheta for a finite alpha.
+        let alpha = 0.9;
+        let e = |r: DVec3, mi: DVec3, mj: DVec3| dipole_ewald_real(r, mi, mj, alpha).energy;
+        let p = dipole_ewald_real(r, mi, mj, alpha);
+        let h = 1e-6;
+        for k in 0..3 {
+            let mut d = DVec3::ZERO;
+            d[k] = h;
+            let g = (e(r + d, mi, mj) - e(r - d, mi, mj)) / (2.0 * h);
+            assert!((p.f_i[k] + g).abs() < 1e-7, "force {k}");
+        }
+        for n in [DVec3::X, DVec3::Y, DVec3::Z] {
+            let rot = |m: DVec3, a: f64| glam::DQuat::from_axis_angle(n, a) * m;
+            let gi = (e(r, rot(mi, h), mj) - e(r, rot(mi, -h), mj)) / (2.0 * h);
+            let gj = (e(r, mi, rot(mj, h)) - e(r, mi, rot(mj, -h))) / (2.0 * h);
+            assert!((p.t_i.dot(n) + gi).abs() < 1e-7 && (p.t_j.dot(n) + gj).abs() < 1e-7);
+        }
+        // Screened to nothing far away.
+        assert!(dipole_ewald_real(DVec3::new(6.0, 0.0, 0.0), mi, mj, 1.0).energy.abs() < 1e-15);
     }
 }

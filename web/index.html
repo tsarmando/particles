@@ -48,6 +48,7 @@
   <fieldset><legend>Dipole solver</legend>
     <label class="wide">Method <select id="solver">
       <option value="cutoff">cutoff (cell list)</option>
+      <option value="pme">Ewald / PME (periodic)</option>
       <option value="fmm">fast multipole</option>
       <option value="direct">direct O(N²)</option></select></label>
     <label><span>Cutoff r<sub>c</sub></span> <input id="rc" type="range" min="2" max="6" step="0.5" value="3.5"><output for="rc"></output></label>
