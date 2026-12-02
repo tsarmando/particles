@@ -1,8 +1,8 @@
 # Architecture
 
 Diagrams for everything in this repository: the fixed C++ program, the Rust
-core with its solvers and FMM, multithreading, the CLI, the WebAssembly
-viewer, and the tests. They are Mermaid diagrams, which GitHub renders
+core with its solvers (cutoff, direct, FMM, Ewald/PME), multithreading, the
+CLI, the WebAssembly viewer, and the tests. They are Mermaid diagrams, which GitHub renders
 inline.
 
 Contents
@@ -14,9 +14,10 @@ Contents
 5. [One time step](#5-one-time-step)
 6. [Force evaluation](#6-force-evaluation)
 7. [Fast multipole method](#7-fast-multipole-method)
-8. [Multithreading](#8-multithreading)
-9. [Web viewer](#9-web-viewer)
-10. [Tests](#10-tests)
+8. [Ewald summation (PME)](#8-ewald-summation-pme)
+9. [Multithreading](#9-multithreading)
+10. [Web viewer](#10-web-viewer)
+11. [Tests](#11-tests)
 
 ---
 
@@ -44,7 +45,8 @@ flowchart LR
 
 The C++ and Rust programs implement the same model (reduced units, WCA
 soft spheres with point dipoles, BAOAB Langevin dynamics). Rust adds the
-direct and FMM solvers, an applied field, multithreading and the web build.
+direct, FMM and Ewald/PME solvers, an applied field, multithreading and the
+web build.
 
 ---
 
@@ -152,6 +154,7 @@ flowchart TB
         lib["lib.rs (re-exports)"]
         system["system.rs<br/>Params, Solver, System, Energies"]
         fmm["fmm.rs<br/>Fmm, dipole_direct"]
+        pme["pme.rs<br/>Pme (SPME), exact Ewald k-sum,<br/>alpha and mesh selection"]
         multi["multi.rs<br/>Multi: multi-index tables,<br/>1/r Taylor recurrence"]
         geom["geom.rs<br/>SimBox, CellList"]
         pair["pair.rs<br/>dipole, switched, wca, wca_wall"]
@@ -162,6 +165,7 @@ flowchart TB
     weblib --> lib
     lib --> system
     system --> fmm
+    system --> pme
     system --> geom
     system --> pair
     system --> rng
@@ -169,12 +173,16 @@ flowchart TB
     fmm --> multi
     fmm --> pair
     fmm --> par
+    pme --> par
+    pme -.-> fft[("rustfft + realfft")]
+    pair -.-> libm[("libm erfc")]
     par -. "feature = parallel" .-> rayon[("rayon")]
     pair --> glam[("glam DVec3")]
 ```
 
 `ferro-web` depends on `ferro-core` with `default-features = false`, so the
 WebAssembly build has no rayon and uses the single-threaded code paths.
+rustfft, realfft and libm are pure Rust, so PME works in the browser too.
 
 ---
 
@@ -194,6 +202,7 @@ classDiagram
         -Energies energy
         -Rng rng
         -Option~Fmm~ fmm
+        -Option~Pme~ pme
         +new(Params) Result
         +step()
         +run(n)
@@ -219,6 +228,7 @@ classDiagram
         Cutoff(rc)
         Direct
         Fmm(FmmParams)
+        Pme(PmeParams)
     }
     class SimBox {
         +DVec3 lo
@@ -253,9 +263,16 @@ classDiagram
         +FmmStats stats
         +evaluate(pos, m) DipoleResult
     }
+    class Pme {
+        +PmeParams params
+        +f64 alpha
+        +mesh [usize; 3]
+        +reciprocal(pos, m) DipoleResult
+    }
     System *-- Params
     System *-- Energies
     System o-- Fmm : cached
+    System o-- Pme : cached per params and box
     System ..> CellList : builds each step
     Params *-- SimBox
     Params *-- Solver
@@ -294,8 +311,9 @@ serial and the trajectory is reproducible from the seed.
 ```mermaid
 flowchart TB
     start(["compute_forces"]) --> zero["zero force, torque, energies"]
-    zero --> sr{"PARALLEL build?"}
-    sr -- "yes" --> srp["CellList::new(rcut)<br/>map_range over particles i:<br/>for_each_neighbor j ≠ i<br/>WCA + switched dipole (cutoff solver)<br/>keep only i's force/torque, ½ energy"]
+    zero --> kern["pick the short-range dipole kernel:<br/>Cutoff → switched bare dipole<br/>Pme → erfc-screened real-space Ewald<br/>Direct, Fmm → none"]
+    kern --> sr{"PARALLEL build?"}
+    sr -- "yes" --> srp["CellList::new(rcut)<br/>map_range over particles i:<br/>for_each_neighbor j ≠ i<br/>WCA + dipole kernel<br/>keep only i's force/torque, ½ energy"]
     sr -- "no" --> srs["for_each_pair (half stencil):<br/>each pair once,<br/>F_j = −F_i (Newton's third law)"]
     srp --> walls
     srs --> walls
@@ -305,18 +323,21 @@ flowchart TB
     lr{"solver"} -- "Cutoff" --> zee
     lr -- "Direct" --> dir["dipole_direct<br/>O(N²)"]
     lr -- "Fmm" --> fm["Fmm::evaluate<br/>O(N), see §7"]
+    lr -- "Pme" --> pm["Pme::reciprocal + self energy<br/>O(N log N), see §8"]
     dir --> add["add dipole forces, torques, energy"]
     fm --> add
+    pm --> add
     add --> zee
     zee{"field H ≠ 0?"} -- "yes" --> zz["τ += μu × H,  U −= μu·H"]
     zee -- "no" --> done(["done"])
     zz --> done
 ```
 
-The short-range cutoff is max(2^(1/6), rc) for the cutoff solver, and the
-WCA range otherwise. The dipole term inside it is multiplied by a C²
-switch S(r), going from 1 at rc − 1 to 0 at rc, so that energy is
-conserved.
+The short-range cutoff is max(2^(1/6), rc) for the cutoff and PME solvers,
+and the WCA range otherwise. For the cutoff solver the dipole term is
+multiplied by a C² switch S(r), going from 1 at rc − 1 to 0 at rc, so that
+energy is conserved. For PME the erfc screening makes the real-space term
+negligible at rc by construction.
 
 ---
 
@@ -415,7 +436,136 @@ Expansion conventions (from `multi.rs`), with G = 1/|x|:
 
 ---
 
-## 8. Multithreading
+## 8. Ewald summation (PME)
+
+### The split
+
+```mermaid
+flowchart LR
+    full["periodic dipole sum<br/>Σ_images Σ_pairs U_dip<br/>(conditionally convergent)"]
+    full --> real["real space<br/>pairs within rc, screened by erfc(αr)<br/>pair::dipole_ewald_real<br/>(cell-list loop, §6)"]
+    full --> rec["reciprocal space<br/>(2π/V) Σ_k≠0 e^(−k²/4α²)/k² |S(k)|²<br/>S(k) = Σ_j (m_j·k) e^(ik·r_j)<br/>Pme::reciprocal"]
+    full --> self["self term<br/>−(2α³/3√π) Σ |m_j|²<br/>pme::self_energy"]
+    full -.-> surf["surface term = 0<br/>(tinfoil boundary)"]
+```
+
+The split parameter α trades work between the two sums: a larger α makes
+the real-space part shorter-ranged and the reciprocal part need more k
+vectors. The total doesn't depend on α, and a test checks this.
+
+### Choosing α and the mesh
+
+```mermaid
+flowchart TB
+    in(["PmeParams: rc, tol, order p"]) --> x["x = screening_x(tol):<br/>solve S(x) = tol, where S is the<br/>truncation factor of the screened force<br/>tensor at the cutoff (erfc + Gaussian × poly(x))"]
+    x --> a["α = x / rc"]
+    a --> t["truncation: k-sum to π m / α = x<br/>→ K ≥ 2αxL/π"]
+    a --> i["interpolation: B-spline force error ~ (α h)^p<br/>→ α h = tol^(1/p), K ≥ αL / tol^(1/p)"]
+    t --> k["K = max(both), rounded up to an<br/>even 2^a 3^b 5^c (fast FFT sizes)"]
+    i --> k
+```
+
+Using erfc(αrc) = tol alone underestimates the force error by about
+(α·rc)⁴. Interpolation, not truncation, decides the mesh size in practice:
+the scan tests (`--ignored`) measured both.
+
+### Reciprocal pipeline
+
+```mermaid
+flowchart TB
+    in(["reciprocal(pos, m)"]) --> spl["1. splines (parallel per particle)<br/>u = K (r − lo) / L per axis;<br/>B-spline values, 1st and 2nd derivatives<br/>at p grid points per axis"]
+    spl --> spread["2. spread (parallel per mesh plane)<br/>Q(g) = Σ_j m_j · ∇_r W(u_j − g)<br/>W = M_p(x) M_p(y) M_p(z)"]
+    spread --> fwd["3. forward 3D FFT, real → half spectrum<br/>(k0 × k1 × (k2/2 + 1))"]
+    fwd --> mul["4. multiply by influence function G(m)<br/>G = e^(−π²m²/α²) / (π V m²) · |b(m)|²"]
+    mul --> inv["5. inverse 3D FFT → mesh potential Φ"]
+    inv --> en["U_rec = ½ Σ_g Q(g) Φ(g)"]
+    inv --> gather["6. gather (parallel per particle)<br/>E_i = −Σ_g ∇W Φ,  τ_i = m_i × E_i<br/>F_i = −Σ_g (∇∇W) m_i Φ"]
+```
+
+### Deterministic parallel spreading
+
+```mermaid
+flowchart LR
+    subgraph buckets["bucket particles by base x index"]
+        b0["bucket a"]
+        b1["bucket a+1"]
+        bp["… bucket a+p−1"]
+    end
+    subgraph task["task for mesh plane a"]
+        sum["for jx in 0..p:<br/>  for j in bucket[(a + jx) mod K0]:<br/>    add particle j's (y, z) stencil<br/>    with x weight index jx"]
+    end
+    b0 --> sum
+    b1 --> sum
+    bp --> sum
+    sum --> plane["Q[a, :, :]<br/>(written by this task only)"]
+```
+
+A particle touches p planes. Rather than many particles racing to add into
+the same cells, each plane gathers its contributions from the p buckets that
+reach it, in bucket order. So the mesh is bitwise identical for any thread
+count.
+
+### 3D FFT layout
+
+```mermaid
+flowchart LR
+    q["Q: real<br/>k0 × k1 × k2"] -- "axis 2: real→complex per row<br/>(one task per plane, in place)" --> h1["k0 × k1 × kh<br/>kh = k2/2 + 1"]
+    h1 -- "axis 1: per plane, transpose<br/>to (c, b), batch FFT, transpose back" --> h2["k0 × k1 × kh"]
+    h2 -- "axis 0: per slab b, gather (c, a),<br/>batch FFT; scatter back per plane" --> h3["spectrum<br/>k0 × k1 × kh"]
+```
+
+The inverse runs the same steps in reverse (complex axes 0 and 1, then
+complex→real along axis 2). Each transpose reads and writes the big array
+along contiguous rows and keeps the strided side in a small per-task buffer.
+Together with real-to-complex transforms and 2-3-5-smooth sizes, that made
+the FFT about 9× faster than the first version.
+
+### Data
+
+```mermaid
+classDiagram
+    class Pme {
+        +PmeParams params
+        +f64 alpha
+        +[usize; 3] mesh
+        -SimBox bx
+        -[FftPair; 2] ffts  axes 0, 1
+        -RealToComplex r2c  axis 2
+        -ComplexToReal c2r  axis 2
+        -Vec~f64~ green  half spectrum
+        +new(params, box)
+        +with_alpha(params, box, alpha)
+        +with_mesh(params, box, alpha, mesh)
+        +reciprocal(pos, m) DipoleResult
+        +matches(params, box) bool
+    }
+    class PmeParams {
+        rc = 4.0
+        tol = 1e-4
+        order = 8
+    }
+    class Spline {
+        idx [usize; 8]
+        v [f64; 8]
+        d1 [f64; 8]
+        d2 [f64; 8]
+    }
+    class pme_rs {
+        <<functions>>
+        alpha_for(rc, tol) f64
+        screening_x(tol) f64
+        self_energy(m, alpha) f64
+        ewald_reciprocal_exact(pos, m, box, alpha, nmax)
+        bspline(w, p)
+        bmod2(K, p)
+    }
+    Pme *-- PmeParams
+    Pme ..> Spline : per particle, per axis
+```
+
+---
+
+## 9. Multithreading
 
 ```mermaid
 flowchart LR
@@ -425,6 +575,7 @@ flowchart LR
         tree["octree build"]
         tw["dual-tree walk"]
         reduce["energy sums<br/>(fixed order)"]
+        bucket["PME bucketing<br/>by base x index"]
     end
     subgraph parallel["parallel (one task per item)"]
         nb["short-range forces<br/>per particle"]
@@ -433,10 +584,14 @@ flowchart LR
         m2lp["M2L<br/>per target node"]
         l2lp["L2L<br/>per node, per level"]
         evp["L2P + near field<br/>per particle"]
+        pspl["PME splines, gather<br/>per particle"]
+        psp["PME spread<br/>per mesh plane"]
+        pfft["PME FFTs<br/>per plane / slab"]
     end
     integ --> cl --> nb --> reduce
     integ --> tree --> p2m --> tw --> m2lp --> l2lp --> evp --> reduce
     integ --> dd --> reduce
+    integ --> pspl --> bucket --> psp --> pfft --> reduce
 ```
 
 What keeps it correct and reproducible:
@@ -473,7 +628,7 @@ Measured on a 10-core i9-9820X (20 hardware threads), in steps per second:
 
 ---
 
-## 9. Web viewer
+## 10. Web viewer
 
 ```mermaid
 sequenceDiagram
@@ -483,7 +638,7 @@ sequenceDiagram
     participant C as ferro-core System
     participant G as Renderer (WebGL2)
     JS->>W: init() loads ferro_web_bg.wasm
-    U->>JS: Reset (N, φ, boundary, solver, seed)
+    U->>JS: Reset (N, φ, boundary, solver: cutoff | pme | fmm | direct, seed)
     JS->>W: new Sim(...)
     W->>C: System::new(Params)
     JS->>G: setBox(side)
@@ -513,7 +668,7 @@ flowchart LR
 
 ---
 
-## 10. Tests
+## 11. Tests
 
 ```mermaid
 flowchart TB
@@ -522,11 +677,12 @@ flowchart TB
         ct2["test_geometry: wrap, minimum image,<br/>octree vs brute force on every axis,<br/>regression tests for the z and y bugs, periodic neighbors"]
         ct3["test_sim: lattice start, octree = brute force,<br/>net force 0, smooth cutoff, NVE energy,<br/>equipartition"]
     end
-    subgraph rt["Rust: 43 tests (42 in the serial build)"]
+    subgraph rt["Rust: 51 tests (50 in the serial build), 3 ignored tuning scans"]
         r1["pair / rng / geom / multi:<br/>gradients, statistics, cell list,<br/>multipole shift exactness"]
         r2["fmm: vs direct (uniform, clustered),<br/>error drops with order, translation invariance,<br/>degenerate inputs"]
         r3["system: NVE for each solver, equipartition,<br/>field alignment, pairwise-reference forces,<br/>identical results for 1/3/8 threads"]
         r4["tests/system.rs: validation, determinism,<br/>Newton's third law, momentum, walls,<br/>solver agreement, Zeeman"]
+        r5["pme: B-spline identities, real-space kernel,<br/>α-invariance, spherical lattice sum − surface term,<br/>PME vs exact k-sum on fluid-like configs,<br/>F = −∇U, error vs order, rc-invariance in System"]
     end
 ```
 

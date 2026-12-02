@@ -2,7 +2,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ferro_core::fmm::{dipole_direct, Fmm};
 use ferro_core::rng::Rng;
-use ferro_core::{side_for_fraction, Boundary, DVec3, FmmParams, Params, SimBox, Solver, System};
+use ferro_core::{side_for_fraction, Boundary, DVec3, FmmParams, Params, PmeParams, SimBox, Solver, System};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
@@ -27,6 +27,8 @@ enum SolverKind {
     Cutoff,
     Direct,
     Fmm,
+    /// Periodic Ewald sum with smooth particle-mesh Ewald.
+    Pme,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -56,6 +58,12 @@ struct RunArgs {
     /// Dipole cutoff radius (cutoff solver).
     #[arg(long, default_value_t = 4.0)]
     rc: f64,
+    /// PME target relative accuracy (sets the Ewald splitting and mesh).
+    #[arg(long, default_value_t = 1e-4)]
+    tol: f64,
+    /// PME B-spline order (4-8).
+    #[arg(long, default_value_t = 8)]
+    pme_order: usize,
     /// FMM expansion order.
     #[arg(long, default_value_t = 5)]
     order: usize,
@@ -143,6 +151,7 @@ fn run(a: RunArgs) -> Result<(), String> {
         SolverKind::Cutoff => Solver::Cutoff { rc: a.rc },
         SolverKind::Direct => Solver::Direct,
         SolverKind::Fmm => Solver::Fmm(FmmParams { order: a.order, theta: a.theta, leaf_size: 16 }),
+        SolverKind::Pme => Solver::Pme(PmeParams { rc: a.rc, tol: a.tol, order: a.pme_order }),
     };
     let field = a.field.as_ref().map_or(DVec3::ZERO, |f| DVec3::new(f[0], f[1], f[2]));
     let p = Params { n: a.n, bx, lambda: a.lambda, kt: a.kt, gamma: a.gamma, dt: a.dt, field, solver, seed: a.seed };

@@ -6,7 +6,8 @@
 use crate::fmm::{dipole_direct, DipoleResult, Fmm, FmmParams};
 use crate::geom::{for_each_neighbor, for_each_pair, Boundary, CellList, SimBox};
 use crate::par;
-use crate::pair::{self, WCA_CUT};
+use crate::pair::{self, Pair, WCA_CUT};
+use crate::pme::{self, Pme, PmeParams};
 use crate::rng::Rng;
 use glam::{DQuat, DVec3};
 
@@ -25,6 +26,9 @@ pub enum Solver {
     Direct,
     /// Fast multipole method. Walls only. O(N).
     Fmm(FmmParams),
+    /// Full periodic dipolar Ewald sum: erfc-screened pairs within rc plus
+    /// smooth particle-mesh Ewald for the rest. Periodic only. O(N log N).
+    Pme(PmeParams),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +100,20 @@ impl Params {
                     return Err("direct and FMM solvers need --boundary walls (open-space sums)".into());
                 }
             }
+            Solver::Pme(pp) => {
+                if !self.bx.periodic() {
+                    return Err("the Ewald/PME solver needs a periodic box".into());
+                }
+                if !(pp.rc > WCA_CUT) || pp.rc > 0.5 * l.min_element() {
+                    return Err("PME real-space cutoff must be in (1.12, half the smallest box side]".into());
+                }
+                if !(pp.tol > 0.0 && pp.tol < 0.1) {
+                    return Err("PME tolerance must be in (0, 0.1)".into());
+                }
+                if !(4..=8).contains(&pp.order) {
+                    return Err("PME spline order must be 4..=8".into());
+                }
+            }
         }
         // Lattice start needs room for n particles at spacing >= ~0.9.
         let usable = if self.bx.periodic() { l } else { l - DVec3::splat(1.0) };
@@ -139,6 +157,7 @@ pub struct System {
     energy: Energies,
     rng: Rng,
     fmm: Option<Fmm>,
+    pme: Option<Pme>,
 }
 
 impl System {
@@ -190,6 +209,7 @@ impl System {
             energy: Energies::default(),
             rng,
             fmm: None,
+            pme: None,
         };
         s.compute_forces();
         Ok(s)
@@ -234,13 +254,24 @@ impl System {
         self.torque.iter_mut().for_each(|t| *t = DVec3::ZERO);
         let mut e = Energies::default();
 
-        // Short-range part: WCA always, plus dipoles in cutoff mode.
-        let dip_rc = match p.solver {
-            Solver::Cutoff { rc } => Some(rc),
+        // Short-range part: WCA always, plus the pairwise dipole term of the
+        // cutoff solver (switched) or of PME (erfc-screened real space).
+        let pme_alpha = match p.solver {
+            Solver::Pme(pp) => {
+                if !matches!(&self.pme, Some(x) if x.matches(&pp, &p.bx)) {
+                    self.pme = Some(Pme::new(pp, p.bx));
+                }
+                self.pme.as_ref().map(|x| x.alpha)
+            }
             _ => None,
         };
-        let rcut = dip_rc.unwrap_or(WCA_CUT).max(WCA_CUT);
-        let dip_mu = if dip_rc.is_some() { mu } else { 0.0 };
+        let kernel = match p.solver {
+            _ if mu == 0.0 => ShortDipole::None,
+            Solver::Cutoff { rc } => ShortDipole::Switched { rc },
+            Solver::Pme(pp) => ShortDipole::EwaldReal { rc: pp.rc, alpha: pme_alpha.unwrap() },
+            _ => ShortDipole::None,
+        };
+        let rcut = kernel.range().max(WCA_CUT);
         if par::PARALLEL {
             // One task per particle over its neighbors (each pair seen from
             // both sides): no shared writes, same result for any thread count.
@@ -252,8 +283,7 @@ impl System {
                     let (fw, w) = pair::wca(r, 1.0);
                     f += fw;
                     ew += 0.5 * w;
-                    if let (Some(rc), true) = (dip_rc, dip_mu > 0.0) {
-                        let d = pair::switched(pair::dipole(r, dip_mu * u[i], dip_mu * u[j]), r, rc, SWITCH_WIDTH);
+                    if let Some(d) = kernel.eval(r, mu * u[i], mu * u[j]) {
                         f += d.f_i;
                         t += d.t_i;
                         ed += 0.5 * d.energy;
@@ -275,8 +305,7 @@ impl System {
                 force[i] += fw;
                 force[j] -= fw;
                 e.wca += ew;
-                if let (Some(rc), true) = (dip_rc, dip_mu > 0.0) {
-                    let d = pair::switched(pair::dipole(r, dip_mu * u[i], dip_mu * u[j]), r, rc, SWITCH_WIDTH);
+                if let Some(d) = kernel.eval(r, mu * u[i], mu * u[j]) {
                     force[i] += d.f_i;
                     force[j] -= d.f_i;
                     torque[i] += d.t_i;
@@ -298,10 +327,10 @@ impl System {
         }
 
         // Long-range dipoles.
-        if mu > 0.0 && dip_rc.is_none() {
+        if mu > 0.0 {
             let m: Vec<DVec3> = self.u.iter().map(|&ui| mu * ui).collect();
-            let res: DipoleResult = match p.solver {
-                Solver::Direct => dipole_direct(&self.pos, &m),
+            let res: Option<DipoleResult> = match p.solver {
+                Solver::Direct => Some(dipole_direct(&self.pos, &m)),
                 Solver::Fmm(fp) => {
                     let reuse = matches!(&self.fmm, Some(f) if f.params.order == fp.order);
                     if !reuse {
@@ -309,15 +338,23 @@ impl System {
                     }
                     let f = self.fmm.as_mut().unwrap();
                     f.params = fp;
-                    f.evaluate(&self.pos, &m)
+                    Some(f.evaluate(&self.pos, &m))
                 }
-                Solver::Cutoff { .. } => unreachable!(),
+                Solver::Pme(_) => {
+                    let pm = self.pme.as_ref().unwrap();
+                    let mut r = pm.reciprocal(&self.pos, &m);
+                    r.energy += pme::self_energy(&m, pm.alpha);
+                    Some(r)
+                }
+                Solver::Cutoff { .. } => None,
             };
-            for i in 0..n {
-                self.force[i] += res.force[i];
-                self.torque[i] += res.torque[i];
+            if let Some(res) = res {
+                for i in 0..n {
+                    self.force[i] += res.force[i];
+                    self.torque[i] += res.torque[i];
+                }
+                e.dipole += res.energy;
             }
-            e.dipole = res.energy;
         }
 
         if p.field != DVec3::ZERO && mu > 0.0 {
@@ -393,6 +430,36 @@ impl System {
     }
 }
 
+/// Pairwise dipole term evaluated in the short-range (cell list) loop.
+#[derive(Clone, Copy)]
+enum ShortDipole {
+    None,
+    /// Bare interaction, smoothly switched off at rc (cutoff solver).
+    Switched { rc: f64 },
+    /// erfc-screened real-space Ewald term (PME solver).
+    EwaldReal { rc: f64, alpha: f64 },
+}
+
+impl ShortDipole {
+    fn range(&self) -> f64 {
+        match *self {
+            ShortDipole::None => 0.0,
+            ShortDipole::Switched { rc } | ShortDipole::EwaldReal { rc, .. } => rc,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, r: DVec3, mi: DVec3, mj: DVec3) -> Option<Pair> {
+        match *self {
+            ShortDipole::None => None,
+            ShortDipole::Switched { rc } => Some(pair::switched(pair::dipole(r, mi, mj), r, rc, SWITCH_WIDTH)),
+            ShortDipole::EwaldReal { rc, alpha } => {
+                (r.length_squared() < rc * rc).then(|| pair::dipole_ewald_real(r, mi, mj, alpha))
+            }
+        }
+    }
+}
+
 /// Rotate u about axis w by angle |w| t.
 fn rotate(u: DVec3, w: DVec3, t: f64) -> DVec3 {
     let wn = w.length();
@@ -432,6 +499,8 @@ mod tests {
         assert!(drift(Solver::Direct, Boundary::Walls, 2000) < 2e-3);
         let fmm = FmmParams { order: 8, theta: 0.5, leaf_size: 16 };
         assert!(drift(Solver::Fmm(fmm), Boundary::Walls, 2000) < 2e-3);
+        let pme = PmeParams::default();
+        assert!(drift(Solver::Pme(pme), Boundary::Periodic, 2000) < 2e-3);
     }
 
     #[test]
@@ -514,6 +583,7 @@ mod tests {
             (SimBox::cube(12.0, Boundary::Periodic), Solver::Cutoff { rc: 4.0 }),
             (SimBox::cube(12.0, Boundary::Walls), Solver::Direct),
             (SimBox::cube(12.0, Boundary::Walls), fmm),
+            (SimBox::cube(12.0, Boundary::Periodic), Solver::Pme(PmeParams::default())),
         ] {
             let p = Params { n: 800, bx, solver, ..Default::default() };
             let run = |threads| {
@@ -532,6 +602,64 @@ mod tests {
                 assert_eq!(one.0, many.0, "{solver:?} positions, {threads} threads");
                 assert_eq!(one.1, many.1);
                 assert_eq!(one.2.to_bits(), many.2.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn pme_does_not_depend_on_the_cutoff() {
+        // Changing rc moves work between real and reciprocal space (alpha
+        // follows rc) but must not change the physics.
+        let base = Params { n: 500, bx: SimBox::cube(11.0, Boundary::Periodic), lambda: 3.0, ..Default::default() };
+        let mut a = System::new(Params { solver: Solver::Pme(PmeParams { rc: 3.0, tol: 1e-6, order: 8 }), ..base }).unwrap();
+        a.run(100);
+        let mut b = System::new(Params { solver: Solver::Pme(PmeParams { rc: 5.0, tol: 1e-6, order: 8 }), ..base }).unwrap();
+        b.pos = a.pos.clone();
+        b.u = a.u.clone();
+        b.compute_forces();
+        let rel = |x: &[DVec3], y: &[DVec3]| {
+            let num: f64 = x.iter().zip(y).map(|(p, q)| (*p - *q).length_squared()).sum();
+            (num / y.iter().map(|q| q.length_squared()).sum::<f64>()).sqrt()
+        };
+        let (ea, eb) = (a.energies().dipole, b.energies().dipole);
+        assert!(((ea - eb) / ea).abs() < 1e-5, "{ea} {eb}");
+        assert!(rel(&a.force, &b.force) < 1e-5);
+        assert!(rel(&a.torque, &b.torque) < 1e-5);
+    }
+
+    #[test]
+    #[ignore]
+    fn scan_pme_on_equilibrated_config() {
+        let base = Params { n: 500, bx: SimBox::cube(11.0, Boundary::Periodic), lambda: 3.0, ..Default::default() };
+        let mut a = System::new(base).unwrap(); // cutoff solver, just to equilibrate
+        a.run(300);
+        let mu = 3f64.sqrt();
+        let m: Vec<DVec3> = a.u.iter().map(|u| mu * *u).collect();
+        for rc in [3.0, 4.0] {
+            let alpha = pme::alpha_for(rc, 1e-5);
+            let nmax = (2.0 * alpha * 5.0 * 11.0 / (2.0 * std::f64::consts::PI)).ceil() as i32;
+            let rex = pme::ewald_reciprocal_exact(&a.pos, &m, &base.bx, alpha, nmax);
+            let mut total = rex.force.clone();
+            for i in 0..500 {
+                for j in 0..500 {
+                    let r = base.bx.delta(a.pos[i], a.pos[j]);
+                    if i != j && r.length() < rc {
+                        total[i] += pair::dipole_ewald_real(r, m[i], m[j], alpha).f_i;
+                    }
+                }
+            }
+            let den: f64 = total.iter().map(|q| q.length_squared()).sum();
+            for order in [6, 8] {
+                for h in [0.25, 0.2, 0.15, 0.1] {
+                    let k = ((11.0 / h) as usize + 1) & !1;
+                    let pm = Pme::with_mesh(PmeParams { rc, tol: 1e-5, order }, base.bx, alpha, [k; 3]);
+                    let r = pm.reciprocal(&a.pos, &m);
+                    let num: f64 = r.force.iter().zip(&rex.force).map(|(p, q)| (*p - *q).length_squared()).sum();
+                    let numt: f64 = r.torque.iter().zip(&rex.torque).map(|(p, q)| (*p - *q).length_squared()).sum();
+                    let dent: f64 = rex.torque.iter().map(|q| q.length_squared()).sum();
+                    eprintln!("rc {rc} alpha {alpha:.3} p={order} K={k} (alpha*h={:.3}): force err/total {:.2e}  torque err/recip {:.2e}",
+                        alpha * 11.0 / k as f64, (num / den).sqrt(), (numt / dent).sqrt());
+                }
             }
         }
     }

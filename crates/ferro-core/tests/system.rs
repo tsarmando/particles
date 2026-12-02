@@ -17,6 +17,9 @@ fn validation_rejects_bad_parameters() {
         Params { solver: Solver::Cutoff { rc: 1.0 }, ..base() }, // < WCA range
         Params { solver: Solver::Direct, ..base() },              // periodic
         Params { solver: Solver::Fmm(FmmParams::default()), ..base() },
+        Params { bx: walls, solver: Solver::Pme(PmeParams::default()), ..base() }, // needs periodic
+        Params { solver: Solver::Pme(PmeParams { rc: 6.0, ..Default::default() }), ..base() },
+        Params { solver: Solver::Pme(PmeParams { order: 3, ..Default::default() }), ..base() },
         Params { n: 5000, ..base() },                              // doesn't fit
         Params { bx: SimBox { hi: DVec3::new(5.0, -6.0, 5.0), ..walls }, ..base() },
     ];
