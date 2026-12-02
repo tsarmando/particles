@@ -1,0 +1,13 @@
+[package]
+name = "ferro-gpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+ferro-core = { version = "0.1.0", path = "../ferro-core", default-features = false }
+futures-channel = "0.3.34"
+wgpu = "30.0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1.0.3"

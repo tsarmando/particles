@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ferro-core", "crates/ferro-cli", "crates/ferro-web"]
+members = ["crates/ferro-core", "crates/ferro-cli", "crates/ferro-web", "crates/ferro-gpu"]
 
 [profile.release]
 opt-level = 3

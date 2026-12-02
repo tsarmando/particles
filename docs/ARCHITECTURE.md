@@ -2,7 +2,7 @@
 
 Diagrams for everything in this repository: the fixed C++ program, the Rust
 core with its solvers (cutoff, direct, FMM, Ewald/PME), multithreading, the
-CLI, the WebAssembly viewer, and the tests. They are Mermaid diagrams, which GitHub renders
+GPU path, the CLI, the WebAssembly viewer, and the tests. They are Mermaid diagrams, which GitHub renders
 inline.
 
 Contents
@@ -16,8 +16,9 @@ Contents
 7. [Fast multipole method](#7-fast-multipole-method)
 8. [Ewald summation (PME)](#8-ewald-summation-pme)
 9. [Multithreading](#9-multithreading)
-10. [Web viewer](#10-web-viewer)
-11. [Tests](#11-tests)
+10. [GPU (wgpu / WebGPU)](#10-gpu-wgpu--webgpu)
+11. [Web viewer](#11-web-viewer)
+12. [Tests](#12-tests)
 
 ---
 
@@ -31,8 +32,11 @@ flowchart LR
     end
     subgraph rust["crates/ (Rust workspace)"]
         core["ferro-core<br/>(library)"]
+        gpu["ferro-gpu<br/>(wgpu + WGSL)"] --> core
         cli["ferro-cli<br/>(binary: ferro)"] --> core
+        cli --> gpu
         web["ferro-web<br/>(cdylib, wasm-bindgen)"] --> core
+        web --> gpu
     end
     subgraph www["web/"]
         html["index.html + main.js"] --> pkg["pkg/<br/>(generated wasm + JS glue)"]
@@ -145,7 +149,12 @@ y half-width.
 ```mermaid
 flowchart TB
     subgraph cli["ferro-cli"]
-        climain["main.rs<br/>run | fmm-check, --threads"]
+        climain["main.rs<br/>run | fmm-check, --threads, --gpu"]
+    end
+    subgraph gpuc["ferro-gpu"]
+        gpulib["lib.rs<br/>GpuSim, buffers, pipelines,<br/>step encoding, readback"]
+        wgsl["sim.wgsl<br/>compute kernels"]
+        gpulib --> wgsl
     end
     subgraph webc["ferro-web"]
         weblib["lib.rs<br/>#[wasm_bindgen] Sim"]
@@ -162,7 +171,11 @@ flowchart TB
         par["par.rs<br/>map_range, for_each_chunk_mut"]
     end
     climain --> lib
+    climain --> gpulib
     weblib --> lib
+    weblib --> gpulib
+    gpulib --> lib
+    gpulib -.-> wgpu[("wgpu<br/>Vulkan / Metal / DX12 / WebGPU")]
     lib --> system
     system --> fmm
     system --> pme
@@ -628,7 +641,118 @@ Measured on a 10-core i9-9820X (20 hardware threads), in steps per second:
 
 ---
 
-## 10. Web viewer
+## 10. GPU (wgpu / WebGPU)
+
+### Where the data lives
+
+```mermaid
+flowchart LR
+    subgraph host["host (CPU)"]
+        sys["System::new(params)<br/>(lattice start, validation)"]
+        rd["read(): f64 energy sums,<br/>trajectory frames, stats"]
+    end
+    subgraph dev["device (GPU), stays resident"]
+        bufs["pos, dir (vec4 f32)<br/>vel_omega, ft (2 × vec4 per particle)<br/>cell_count, cell_slots<br/>state: step counter, overflow flag"]
+        kern["compute kernels<br/>(sim.wgsl)"]
+        kern <--> bufs
+    end
+    sys -- "upload once<br/>(from_system)" --> bufs
+    bufs -- "copy to staging + map<br/>(only when asked)" --> rd
+    host -- "step(n): one command buffer<br/>per 256 steps" --> kern
+```
+
+### One time step = 5 dispatches
+
+```mermaid
+flowchart LR
+    i1["integrate_first<br/>B A O A, wrap or reflect<br/>(per particle)"] --> cc["clear_cells<br/>(per cell)"]
+    cc --> bn["bin<br/>atomicAdd slot in cell<br/>(per particle)"]
+    bn --> fc["forces_cells<br/>27 neighbor cells<br/>(per particle)"]
+    fc --> i2["integrate_second<br/>B, step counter + 1<br/>(per particle)"]
+    i1 -. "direct solver or<br/>box < 3 cells wide" .-> fa["forces_allpairs<br/>64-particle tiles in<br/>workgroup memory"]
+    fa -.-> i2
+```
+
+WebGPU makes each dispatch's storage writes visible to the next one in the
+same pass, so the steps chain without host round trips.
+
+### Cell list without a prefix sum
+
+```mermaid
+flowchart TB
+    p["particle i"] --> c["cell c = floor((r − lo) / L · ncell)"]
+    c --> a["slot = atomicAdd(cell_count[c], 1)"]
+    a --> ok{"slot < slots per cell?"}
+    ok -- "yes" --> w["cell_slots[c · S + slot] = i"]
+    ok -- "no" --> f["atomicMax(state[1], 1)<br/>overflow → reported by read()"]
+```
+
+Slots per cell S = ceil(1.6 × cell volume) + 8. WCA spheres can't pack
+denser than about 1.42 per unit volume, so S only runs out for unphysically
+compressed systems, and then it's reported rather than silently wrong.
+
+### Random numbers
+
+```mermaid
+flowchart LR
+    k["key = pcg(seed ⊕ pcg(step ⊕ pcg(i)))"] --> u["uniform_k = (pcg(key ⊕ pcg(k)) >> 8 + ½) / 2²⁴"]
+    u --> g["Box–Muller → 3 normals for v,<br/>3 for ω"]
+```
+
+The RNG is counter-based, keyed on (seed, step, particle), so there's no RNG
+state per particle and the stream is the same however work is scheduled.
+
+### Bindings
+
+```mermaid
+classDiagram
+    class Group0 {
+        0 uniform Params
+        1 storage pos: vec4 per particle
+        2 storage dir: vec4 per particle
+        3 storage vel_omega: 2 vec4 per particle
+        4 storage ft: force+U_dip, torque+U_wca
+        5 storage cell_count: atomic u32 per cell
+        6 storage cell_slots: u32 × S per cell
+        7 storage state: step, overflow
+    }
+    class Params {
+        lo, len, field: vec4
+        ncell: vec4u, w = slots S
+        n, flags, seed
+        rc, rcut, mu, dt
+        c, sv, sw, switch_w
+        inv_mass, inv_inertia
+    }
+    Group0 *-- Params
+```
+
+WebGPU allows 8 storage buffers per stage by default, hence velocity and
+angular velocity share one buffer, as do force and torque. The energy shares
+ride in the w components.
+
+### Browser frame loop (GPU mode)
+
+```mermaid
+sequenceDiagram
+    participant JS as main.js
+    participant W as GpuSim (wasm)
+    participant D as GPU (WebGPU)
+    loop every animation frame
+        JS->>W: step(steps per frame)
+        W->>D: submit command buffer (5 dispatches × steps)
+        JS->>W: await read_positions()
+        W->>D: copy pos, dir → staging, mapAsync
+        D-->>W: mapped
+        W-->>JS: Float32Array (3N positions + 3N directions)
+        JS->>JS: renderer.update + draw (WebGL2)
+        Note over JS: slider changes made during the await<br/>are queued and applied afterwards
+    end
+```
+
+---
+
+## 11. Web viewer
 
 ```mermaid
 sequenceDiagram
@@ -668,7 +792,7 @@ flowchart LR
 
 ---
 
-## 11. Tests
+## 12. Tests
 
 ```mermaid
 flowchart TB
@@ -684,8 +808,14 @@ flowchart TB
         r4["tests/system.rs: validation, determinism,<br/>Newton's third law, momentum, walls,<br/>solver agreement, Zeeman"]
         r5["pme: B-spline identities, real-space kernel,<br/>α-invariance, spherical lattice sum − surface term,<br/>PME vs exact k-sum on fluid-like configs,<br/>F = −∇U, error vs order, rc-invariance in System"]
     end
+    subgraph gt["GPU: 7 tests (skipped without an adapter)"]
+        g1["forces, torques, energies vs f64 CPU<br/>for every neighbor layout"]
+        g2["NVE drift, equipartition,<br/>same statistics as the CPU"]
+        g3["layout choice, live parameter changes,<br/>unsupported solvers rejected"]
+    end
 ```
 
 Run them with `cd cpp/build && ctest`, `cargo test --release`, and
 `cargo test --release --no-default-features -p ferro-core` (the serial
-build).
+build). Prefix `WGPU_ADAPTER_NAME=llvmpipe` to run the GPU tests on Mesa's
+software Vulkan.
