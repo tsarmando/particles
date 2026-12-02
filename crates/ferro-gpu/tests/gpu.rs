@@ -1,4 +1,5 @@
-//! GPU vs CPU. Each test is skipped (with a note) if no adapter is found.
+//! GPU vs CPU. Each test is skipped (with a note) if no adapter is found,
+//! unless FERRO_REQUIRE_GPU is set.
 //! Pick an adapter with WGPU_ADAPTER_NAME, e.g. "llvmpipe" for Mesa's
 //! software Vulkan.
 use ferro_core::{Boundary, DVec3, Params, SimBox, Solver, System};
@@ -7,7 +8,9 @@ use ferro_gpu::{blocking, GpuSim, Neighbors};
 fn gpu_or_skip(sys: &System) -> Option<GpuSim> {
     match blocking::from_system(sys) {
         Ok(g) => Some(g),
-        Err(e) if e.starts_with("no GPU adapter") => {
+        // CI sets FERRO_REQUIRE_GPU=1 so a missing adapter fails instead of
+        // silently skipping every test.
+        Err(e) if e.starts_with("no GPU adapter") && std::env::var_os("FERRO_REQUIRE_GPU").is_none() => {
             eprintln!("skipping: {e}");
             None
         }

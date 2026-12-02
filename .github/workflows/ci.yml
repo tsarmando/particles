@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cpp:
+    name: C++ (CMake + GoogleTest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (fetches Eigen and GoogleTest)
+        run: cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build cpp/build -j
+      - name: Test
+        run: ctest --test-dir cpp/build --output-on-failure
+      - name: Octree vs brute force
+        run: cpp/build/forces 500 0.002 0 8 0 8 0 8 3.5 0 --check
+
+  rust:
+    name: Rust (threaded + single-threaded, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (native)
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Clippy (single-threaded core)
+        run: cargo clippy --release --all-targets --no-default-features -p ferro-core -- -D warnings
+      - name: Clippy (wasm)
+        run: cargo clippy --release --target wasm32-unknown-unknown -p ferro-web -- -D warnings
+      - name: Test (threaded)
+        run: cargo test --release --workspace --exclude ferro-gpu
+      - name: Test (single-threaded core, as in the browser)
+        run: cargo test --release --no-default-features -p ferro-core
+
+  gpu:
+    name: GPU tests (Mesa llvmpipe, software Vulkan)
+    runs-on: ubuntu-latest
+    env:
+      WGPU_ADAPTER_NAME: llvmpipe
+      WGPU_BACKEND: vulkan
+      FERRO_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+      - name: Show Vulkan devices
+        run: vulkaninfo --summary | grep -E "deviceName|driverName" || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test ferro-gpu
+        run: cargo test --release -p ferro-gpu -- --nocapture
+
+  web:
+    name: Web build (wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: wasm-bindgen version from Cargo.lock
+        id: wb
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wb.outputs.version }}
+      - name: Build
+        run: ./web/build.sh
+      - name: Upload viewer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrofluid-web
+          path: |
+            web/index.html
+            web/main.js
+            web/render.js
+            web/pkg/
