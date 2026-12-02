@@ -28,6 +28,13 @@
   #err { color: #ff8a7a; white-space: pre-wrap; }
   .legend-bar { height: 8px; border-radius: 4px; background: linear-gradient(90deg, #3366d9, #ccccc7, #e0473a); margin: 4px 0 2px; }
   .legend-ends { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+  /* Phones / narrow windows: view on top, controls scroll underneath. */
+  @media (max-width: 700px) {
+    body { flex-direction: column; height: auto; min-height: 100vh; }
+    canvas { flex: none; width: 100%; height: 60vh; }
+    aside { width: 100%; border-left: none; border-top: 1px solid var(--line); overflow: visible; }
+    input[type=number], select { font-size: 16px; } /* stops iOS zooming into inputs */
+  }
 </style>
 </head>
 <body>
