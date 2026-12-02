@@ -89,12 +89,37 @@ jobs:
           tool: wasm-bindgen@${{ steps.wb.outputs.version }}
       - name: Build
         run: ./web/build.sh
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp web/index.html web/main.js web/render.js _site/
+          cp -r web/pkg _site/pkg
       - name: Upload viewer
         uses: actions/upload-artifact@v4
         with:
           name: ferrofluid-web
-          path: |
-            web/index.html
-            web/main.js
-            web/render.js
-            web/pkg/
+          path: _site/
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site/
+
+  deploy:
+    name: Deploy viewer to GitHub Pages
+    # Only from master, and only when every test job passed.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [cpp, rust, gpu, web]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
