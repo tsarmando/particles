@@ -94,6 +94,9 @@ struct RunArgs {
     /// Worker threads (default: all cores).
     #[arg(short = 't', long)]
     threads: Option<usize>,
+    /// Run on the GPU (cutoff and direct solvers; f32).
+    #[arg(long)]
+    gpu: bool,
     /// Extended-XYZ trajectory file (readable by OVITO / ASE).
     #[arg(short, long)]
     out: Option<String>,
@@ -155,7 +158,13 @@ fn run(a: RunArgs) -> Result<(), String> {
     };
     let field = a.field.as_ref().map_or(DVec3::ZERO, |f| DVec3::new(f[0], f[1], f[2]));
     let p = Params { n: a.n, bx, lambda: a.lambda, kt: a.kt, gamma: a.gamma, dt: a.dt, field, solver, seed: a.seed };
-    let mut sys = System::new(p)?;
+    let mut engine = if a.gpu {
+        let g = ferro_gpu::blocking::new(p)?;
+        eprintln!("GPU: {} ({:?}), neighbors {:?}", g.adapter_info.name, g.adapter_info.backend, g.neighbors);
+        Engine::Gpu(Box::new(g))
+    } else {
+        Engine::Cpu(Box::new(System::new(p)?))
+    };
     let l = bx.length();
     eprintln!(
         "N={} box={:.2}x{:.2}x{:.2} phi={:.3} lambda={} kT={} gamma={} solver={:?} threads={}",
@@ -168,39 +177,75 @@ fn run(a: RunArgs) -> Result<(), String> {
     println!("#{:>9} {:>9} {:>11} {:>11} {:>11} {:>11} {:>11} {:>8} {:>8}", "step", "time", "KE/N", "KErot/N", "Udip/N", "Uwca/N", "Etot/N", "Mz", "|M|");
     let every = a.every.max(1);
     let t0 = Instant::now();
-    for s in 0..=a.steps {
-        if s % every == 0 {
-            let e = sys.energies();
-            let n = a.n as f64;
-            let m = sys.magnetization();
-            println!(
-                "{:>10} {:>9.3} {:>11.5} {:>11.5} {:>11.5} {:>11.5} {:>11.5} {:>8.4} {:>8.4}",
-                s, sys.time(), e.kinetic / n, e.rotational / n, e.dipole / n, e.wca / n, e.total() / n, m.z, m.length()
-            );
-            if let Some(w) = out.as_mut() {
-                write_frame(w, &sys).map_err(|e| e.to_string())?;
-            }
+    let mut done = 0;
+    loop {
+        let snap = engine.snapshot()?;
+        let e = snap.energies;
+        let n = a.n as f64;
+        let m = snap.u.iter().copied().sum::<DVec3>() / n;
+        println!(
+            "{:>10} {:>9.3} {:>11.5} {:>11.5} {:>11.5} {:>11.5} {:>11.5} {:>8.4} {:>8.4}",
+            done, done as f64 * a.dt, e.kinetic / n, e.rotational / n, e.dipole / n, e.wca / n, e.total() / n, m.z, m.length()
+        );
+        if let Some(w) = out.as_mut() {
+            write_frame(w, &bx, done as f64 * a.dt, &snap.pos, &snap.u).map_err(|e| e.to_string())?;
         }
-        if s < a.steps {
-            sys.step();
+        if done >= a.steps {
+            break;
         }
+        let k = every.min(a.steps - done);
+        engine.advance(k);
+        done += k;
     }
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("{} steps in {:.2}s ({:.1} steps/s)", a.steps, secs, a.steps as f64 / secs);
     Ok(())
 }
 
-fn write_frame(w: &mut impl Write, s: &System) -> std::io::Result<()> {
-    let bx = s.params.bx;
+/// CPU or GPU simulation behind one interface for the run loop.
+enum Engine {
+    Cpu(Box<System>),
+    Gpu(Box<ferro_gpu::GpuSim>),
+}
+
+struct Snapshot {
+    energies: ferro_core::Energies,
+    pos: Vec<DVec3>,
+    u: Vec<DVec3>,
+}
+
+impl Engine {
+    fn advance(&mut self, k: usize) {
+        match self {
+            Engine::Cpu(s) => s.run(k),
+            Engine::Gpu(g) => g.step(k),
+        }
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, String> {
+        match self {
+            Engine::Cpu(s) => Ok(Snapshot { energies: s.energies(), pos: s.pos.clone(), u: s.u.clone() }),
+            Engine::Gpu(g) => {
+                let st = ferro_gpu::blocking::read(g)?;
+                if st.overflow {
+                    return Err("GPU cell list overflowed (system too dense); use the CPU path".into());
+                }
+                Ok(Snapshot { energies: st.energies, pos: st.pos, u: st.u })
+            }
+        }
+    }
+}
+
+fn write_frame(w: &mut impl Write, bx: &SimBox, time: f64, pos: &[DVec3], u: &[DVec3]) -> std::io::Result<()> {
     let l = bx.length();
     let pbc = if bx.periodic() { "T T T" } else { "F F F" };
-    writeln!(w, "{}", s.pos.len())?;
+    writeln!(w, "{}", pos.len())?;
     writeln!(
         w,
         "Lattice=\"{} 0 0 0 {} 0 0 0 {}\" Origin=\"{} {} {}\" pbc=\"{pbc}\" Properties=species:S:1:pos:R:3:dipole:R:3 Time={}",
-        l.x, l.y, l.z, bx.lo.x, bx.lo.y, bx.lo.z, s.time()
+        l.x, l.y, l.z, bx.lo.x, bx.lo.y, bx.lo.z, time
     )?;
-    for (r, u) in s.pos.iter().zip(&s.u) {
+    for (r, u) in pos.iter().zip(u) {
         writeln!(w, "P {:.5} {:.5} {:.5} {:.5} {:.5} {:.5}", r.x, r.y, r.z, u.x, u.y, u.z)?;
     }
     Ok(())

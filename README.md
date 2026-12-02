@@ -4,7 +4,8 @@ Molecular dynamics of a ferrofluid: single-domain magnetic nanoparticles in a
 non-magnetic solvent, modeled as soft spheres carrying point dipoles.
 
 * `cpp/` is the original C++ program, fixed and modernized (Eigen, CMake).
-* `crates/` is a Rust rewrite with a fast multipole method (FMM).
+* `crates/` is a Rust rewrite with a fast multipole method (FMM), periodic Ewald (PME),
+  multithreading, and a GPU path (wgpu: Vulkan/Metal/DX12, and WebGPU in the browser).
 * `docs/ARCHITECTURE.md` has diagrams of all of the above (structure, time step, FMM, threading, web).
 * `web/` is an interactive browser viewer: the Rust core compiled to WebAssembly and drawn with WebGL2.
 
@@ -153,6 +154,41 @@ results are bitwise identical for any thread count. Speedup on a 10-core
 i9-9820X with 20 threads vs the old serial code: cutoff 5.4×, FMM 5.8×,
 direct 7.6×. Per-core numbers are in `docs/ARCHITECTURE.md` §8.
 
+### GPU (`ferro-gpu`)
+
+`--gpu` runs the whole time step on the GPU with wgpu: BAOAB integration with a
+counter-based RNG, a cell list built with atomics, and forces from the 27 neighbor
+cells (cutoff solver) or tiled all-pairs (direct solver). State stays on the device and
+is copied back only for reports, trajectory frames or drawing. FMM and PME stay on the
+CPU: WebGPU has no FFT library, and the FMM tree walk is a poor fit for GPUs.
+
+```sh
+cargo run --release --bin ferro -- run -n 262144 --phi 0.1 --lambda 4 --gpu
+WGPU_ADAPTER_NAME=llvmpipe cargo test --release -p ferro-gpu   # Mesa software Vulkan
+```
+
+It runs in f32, because WebGPU has no f64. Tests compare it with the f64 CPU code:
+* forces and torques agree to 2–6×10⁻⁶ for every neighbor layout;
+* NVE drift is −5×10⁻⁵ per particle over 4000 steps;
+* the thermostat gives exact equipartition;
+* equilibrium dipolar energy and magnetization match the CPU within statistical error.
+
+Cell slots are filled by atomics, so GPU runs are reproducible statistically but not
+bitwise. Speed, RTX 3090 Ti vs 20 CPU threads:
+
+| workload | CPU | GPU | speedup |
+|---|---|---|---|
+| cutoff, N = 8 000 | 133 steps/s | 2 700 | 20× |
+| cutoff, N = 64 000 | 15 | 622 | 42× |
+| cutoff, N = 262 144 | 3.1 | 75 | 24× |
+| cutoff, N = 1 000 000 | 0.5 | 11.7 | 23× |
+| direct, N = 16 000 | 2.4 | 250 | 104× |
+| direct, N = 65 536 | 0.1 | 28 | 280× |
+
+Past ~100k particles GPU throughput falls faster than 1/N. Particles are never re-sorted by
+position, so neighbor reads become scattered. Periodic spatial sorting is the next
+optimization.
+
 ## Web viewer
 
 ```sh
@@ -162,7 +198,8 @@ cargo install wasm-bindgen-cli --version <same as wasm-bindgen in Cargo.lock>
 python3 -m http.server -d web 8000         # open http://localhost:8000
 ```
 
-Solvers in the browser: cutoff, Ewald/PME (periodic), FMM and direct (walls). The web build is
-single-threaded. Live controls: λ, temperature, friction, field strength/axis, steps per frame. Reset is needed
+Solvers in the browser: cutoff, Ewald/PME (periodic), FMM and direct (walls). The CPU path in
+the browser is single-threaded. Tick **GPU** to run the cutoff or direct solver through WebGPU
+(Chrome/Edge; checked at 20 000 particles and ~2000 steps/s on an RTX 3090 Ti). Live controls: λ, temperature, friction, field strength/axis, steps per frame. Reset is needed
 to change N, the volume fraction, or the boundary. The solver can switch live.
 Color shows alignment with the field axis; white and dark caps mark the north and south poles.

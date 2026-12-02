@@ -39,10 +39,11 @@
   <div class="buttons"><button id="pause">Pause</button><button id="reset">Reset</button></div>
 
   <fieldset><legend>System (Reset to apply)</legend>
-    <label class="wide">Particles <input id="n" type="number" min="10" max="20000" value="1000"></label>
+    <label class="wide">Particles <input id="n" type="number" min="10" max="500000" value="1000"></label>
     <label>Vol. fraction <input id="phi" type="range" min="0.02" max="0.3" step="0.01" value="0.1"><output for="phi"></output></label>
     <label class="wide">Boundary <select id="boundary"><option value="periodic">periodic</option><option value="walls">walls</option></select></label>
     <label class="wide">Seed <input id="seed" type="number" value="1"></label>
+    <label class="wide">GPU <span><input id="gpu" type="checkbox"> WebGPU <span class="note" id="gpunote"></span></span></label>
   </fieldset>
 
   <fieldset><legend>Dipole solver</legend>

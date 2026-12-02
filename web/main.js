@@ -1,4 +1,4 @@
-import init, { Sim } from './pkg/ferro_web.js';
+import init, { Sim, GpuSim } from './pkg/ferro_web.js';
 import { Renderer } from './render.js';
 
 const $ = (id) => document.getElementById(id);
@@ -8,6 +8,15 @@ const err = (e) => { $('err').textContent = e ? String(e.message || e) : ''; };
 await init();
 const renderer = new Renderer($('view'));
 let sim = null, paused = false;
+// GPU mode: `sim` is a GpuSim. Its readbacks are async, and parameter changes
+// must wait until a readback finishes, so UI changes made meanwhile queue up.
+let gpuMode = false, busy = false, pending = [], generation = 0;
+const GPU_SOLVERS = ['cutoff', 'direct'];
+
+if (!navigator.gpu) {
+  $('gpu').disabled = true;
+  $('gpunote').textContent = '(not available in this browser)';
+}
 let stepTimes = [];
 
 for (const el of document.querySelectorAll('input[type=range]')) {
@@ -38,21 +47,34 @@ function syncSolverUI() {
   }[s];
 }
 
-function reset() {
+async function reset() {
   syncSolverUI();
+  const gen = ++generation;
+  const wantGpu = $('gpu').checked && GPU_SOLVERS.includes($('solver').value);
+  if ($('gpu').checked && !wantGpu) $('gpunote').textContent = '(FMM and PME run on the CPU)';
+  const args = [parseInt($('n').value), num('phi'), $('boundary').value === 'walls', $('solver').value,
+    num('rc'), num('lambda'), num('kt'), num('gamma'), BigInt(parseInt($('seed').value) || 1)];
   try {
-    sim?.free();
-    sim = new Sim(parseInt($('n').value), num('phi'), $('boundary').value === 'walls', $('solver').value,
-      num('rc'), num('lambda'), num('kt'), num('gamma'), BigInt(parseInt($('seed').value) || 1));
+    const old = sim;
+    sim = null;
+    while (busy) await new Promise((r) => setTimeout(r, 5)); // let a pending readback finish
+    old?.free();
+    const next = wantGpu ? await GpuSim.create(...args) : new Sim(...args);
+    if (gen !== generation) { next.free(); return; } // superseded by a newer reset
+    gpuMode = wantGpu;
+    if (gpuMode) $('gpunote').textContent = next.adapter();
     const f = fieldVec();
-    sim.set_field(f[0], f[1], f[2]);
-    renderer.setBox(sim.side());
+    next.set_field(f[0], f[1], f[2]);
+    renderer.setBox(next.side());
+    stepTimes = [];
+    sim = next;
     err(null);
   } catch (e) { sim = null; err(e); }
 }
 
 function live(fn) {
-  return () => { if (!sim) return; try { fn(); err(null); } catch (e) { err(e); } };
+  const run = () => { if (!sim) return; try { fn(); err(null); } catch (e) { err(e); } };
+  return () => (busy ? pending.push(run) : run());
 }
 $('lambda').addEventListener('input', live(() => sim.set_lambda(num('lambda'))));
 $('kt').addEventListener('input', live(() => sim.set_kt(num('kt'))));
@@ -60,11 +82,13 @@ $('gamma').addEventListener('input', live(() => sim.set_gamma(num('gamma'))));
 const setField = live(() => { const f = fieldVec(); sim.set_field(f[0], f[1], f[2]); });
 $('field').addEventListener('input', setField);
 $('axis').addEventListener('change', setField);
-$('rc').addEventListener('change', live(() => sim.set_solver($('solver').value, num('rc'))));
+// On the GPU a new cutoff can change the cell layout, so rebuild there.
+$('rc').addEventListener('change', () => (gpuMode ? reset() : live(() => sim.set_solver($('solver').value, num('rc')))()));
 $('solver').addEventListener('change', () => {
   const before = $('boundary').value;
   syncSolverUI();
   if ($('boundary').value !== before) return reset(); // boundary changed: need a new box
+  if ($('gpu').checked) return reset(); // GPU: other layout, or back to the CPU for FMM/PME
   live(() => sim.set_solver($('solver').value, num('rc')))();
 });
 $('boundary').addEventListener('change', () => {
@@ -73,10 +97,11 @@ $('boundary').addEventListener('change', () => {
   reset();
 });
 $('reset').addEventListener('click', reset);
+$('gpu').addEventListener('change', reset);
 $('pause').addEventListener('click', () => { paused = !paused; $('pause').textContent = paused ? 'Run' : 'Pause'; });
 
-function showStats(stepsPerSec) {
-  const s = sim.stats();
+async function showStats(stepsPerSec) {
+  const s = gpuMode ? await sim.stats() : sim.stats();
   const axis = parseInt($('axis').value);
   const m = [s[7], s[8], s[9]];
   const rows = [
@@ -92,24 +117,43 @@ function showStats(stepsPerSec) {
 }
 
 let lastStats = 0;
-function frame(t) {
-  if (sim) {
-    if (!paused) {
+async function frame(t) {
+  const s = sim;
+  if (s) {
+    busy = true;
+    try {
       const n = parseInt($('spf').value);
       const t0 = performance.now();
-      sim.step(n);
-      stepTimes.push([performance.now() - t0, n]);
-      if (stepTimes.length > 30) stepTimes.shift();
-    }
-    const ax = [0, 0, 0];
-    ax[parseInt($('axis').value)] = 1;
-    renderer.setField(ax, num('field'));
-    renderer.update(sim.positions(), sim.orientations());
-    if (t - lastStats > 250) {
-      const ms = stepTimes.reduce((a, [dt]) => a + dt, 0), steps = stepTimes.reduce((a, [, n]) => a + n, 0);
-      showStats(paused || !ms ? 0 : (1000 * steps) / ms);
-      lastStats = t;
-    }
+      if (!paused) s.step(n);
+      let pos, dir;
+      if (gpuMode) {
+        // Wait for the GPU to finish the steps and copy positions back.
+        const buf = await s.read_positions();
+        const k = buf.length / 2;
+        pos = buf.subarray(0, k);
+        dir = buf.subarray(k);
+      } else {
+        pos = s.positions();
+        dir = s.orientations();
+      }
+      if (!paused) {
+        stepTimes.push([performance.now() - t0, n]);
+        if (stepTimes.length > 30) stepTimes.shift();
+      }
+      if (s === sim) {
+        const ax = [0, 0, 0];
+        ax[parseInt($('axis').value)] = 1;
+        renderer.setField(ax, num('field'));
+        renderer.update(pos, dir);
+        if (t - lastStats > 250) {
+          const ms = stepTimes.reduce((a, [dt]) => a + dt, 0), steps = stepTimes.reduce((a, [, k]) => a + k, 0);
+          await showStats(paused || !ms ? 0 : (1000 * steps) / ms);
+          lastStats = t;
+        }
+      }
+    } catch (e) { err(e); }
+    busy = false;
+    for (const f of pending.splice(0)) f();
   }
   renderer.draw();
   requestAnimationFrame(frame);
