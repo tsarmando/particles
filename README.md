@@ -1,5 +1,7 @@
 # Ferrofluid simulation
 
+![Web viewer: 800 dipolar particles forming chains along an applied field](web/screenshot.png)
+
 Molecular dynamics of a ferrofluid: single-domain magnetic nanoparticles in a
 non-magnetic solvent, modeled as soft spheres carrying point dipoles.
 
