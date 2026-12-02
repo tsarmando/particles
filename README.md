@@ -4,6 +4,8 @@
 
 ![Web viewer: 800 dipolar particles forming chains along an applied field](web/screenshot.png)
 
+**Live demo: https://tsarmando.github.io/particles/** (runs in your browser; tick *GPU* for WebGPU in Chrome/Edge)
+
 Molecular dynamics of a ferrofluid: single-domain magnetic nanoparticles in a
 non-magnetic solvent, modeled as soft spheres carrying point dipoles.
 
@@ -202,6 +204,7 @@ cargo install wasm-bindgen-cli --version <same as wasm-bindgen in Cargo.lock>
 python3 -m http.server -d web 8000         # open http://localhost:8000
 ```
 
+The viewer is deployed to GitHub Pages by CI after every green push to `master`.
 Solvers in the browser: cutoff, Ewald/PME (periodic), FMM and direct (walls). The CPU path in
 the browser is single-threaded. Tick **GPU** to run the cutoff or direct solver through WebGPU
 (Chrome/Edge; checked at 20 000 particles and ~2000 steps/s on an RTX 3090 Ti). Live controls: λ, temperature, friction, field strength/axis, steps per frame. Reset is needed
